@@ -9,7 +9,7 @@ const failure = (error: unknown) => ({
 });
 
 /** Same names, arguments and answers as TG Cerber's cloud mode, so a prompt written against one works against the other. */
-export function createServer(vault: Vault, version: string): McpServer {
+export function createServer(vault: Promise<Vault>, version: string): McpServer {
   const server = new McpServer(
     { name: 'tgcerber-archive', version },
     {
@@ -67,7 +67,7 @@ export function createServer(vault: Vault, version: string): McpServer {
         'version of an edited message, member-list snapshots and service rows.',
       inputSchema: {},
     },
-    async () => guarded(() => vault.listAccounts()),
+    async () => guarded(async () => (await vault).listAccounts()),
   );
 
   server.registerTool(
@@ -76,7 +76,7 @@ export function createServer(vault: Vault, version: string): McpServer {
       description: 'The Telegram folders the account owner keeps, with how many archived chats each holds. Folder names are accepted by list_chats and search_messages.',
       inputSchema: { account: account.optional() },
     },
-    async ({ account }) => guarded(() => vault.listFolders(account)),
+    async ({ account }) => guarded(async () => (await vault).listFolders(account)),
   );
 
   server.registerTool(
@@ -102,7 +102,7 @@ export function createServer(vault: Vault, version: string): McpServer {
           ),
       },
     },
-    async ({ account, folder, unreadOnly }) => guarded(() => vault.listChats(account, folder, { unreadOnly })),
+    async ({ account, folder, unreadOnly }) => guarded(async () => (await vault).listChats(account, folder, { unreadOnly })),
   );
 
   server.registerTool(
@@ -117,7 +117,7 @@ export function createServer(vault: Vault, version: string): McpServer {
         'isError. `note` explains a partial answer (no list recorded yet, or Telegram hides the members).',
       inputSchema: { account, chat },
     },
-    async ({ account, chat }) => guarded(() => vault.listChatMembers(account, chat)),
+    async ({ account, chat }) => guarded(async () => (await vault).listChatMembers(account, chat)),
   );
 
   server.registerTool(
@@ -139,7 +139,7 @@ export function createServer(vault: Vault, version: string): McpServer {
       },
     },
     async ({ account, chat, limit, before, after, includeService, includeDocumentText }) =>
-      guarded(() => vault.getMessages(account, chat, { limit, before, after, includeService, includeDocumentText })),
+      guarded(async () => (await vault).getMessages(account, chat, { limit, before, after, includeService, includeDocumentText })),
   );
 
   server.registerTool(
@@ -165,7 +165,7 @@ export function createServer(vault: Vault, version: string): McpServer {
       },
     },
     async ({ query, account, chat, folder, sender, before, after, includeService, includeDocumentText, limit }) =>
-      guarded(() => vault.search(query, { account, chat, folder, sender, before, after, includeService, includeDocumentText, limit })),
+      guarded(async () => (await vault).search(query, { account, chat, folder, sender, before, after, includeService, includeDocumentText, limit })),
   );
 
   server.registerTool(
@@ -177,7 +177,7 @@ export function createServer(vault: Vault, version: string): McpServer {
         'archive witnessed since 2026-09-10; an edited message with none says so in `note`.',
       inputSchema: { account, chat, msgId },
     },
-    async ({ account, chat, msgId }) => guarded(() => vault.getMessageHistory(account, chat, msgId)),
+    async ({ account, chat, msgId }) => guarded(async () => (await vault).getMessageHistory(account, chat, msgId)),
   );
 
   server.registerTool(
@@ -191,7 +191,7 @@ export function createServer(vault: Vault, version: string): McpServer {
     },
     async ({ account, chat, msgId }) => {
       try {
-        return mediaContent(await vault.getMedia(account, chat, msgId));
+        return mediaContent(await (await vault).getMedia(account, chat, msgId));
       } catch (error) {
         return failure(error);
       }

@@ -48,15 +48,14 @@ function config(): { archiveUrl: string; token: string; password: string; refres
   return { archiveUrl, token, password, refreshMs };
 }
 
-async function open(): Promise<Vault> {
-  const { archiveUrl, token, password, refreshMs } = config();
+async function open({ archiveUrl, token, password, refreshMs }: ReturnType<typeof config>): Promise<Vault> {
   const bundle = await fetchBundle(archiveUrl, token);
   try {
     // The bundle is fetched again while serving, so an archive that grows after the bridge started
     // — the live tap seals messages every few seconds — is read as it is now, not as it was.
     return await Vault.open(bundle, password, { refetch: () => fetchBundle(archiveUrl, token), refreshMs });
   } catch (error) {
-    if (error instanceof WrongPasswordError) fail('wrong archive password');
+    if (error instanceof WrongPasswordError) throw new Error('wrong archive password');
     throw error;
   }
 }
@@ -105,18 +104,27 @@ async function main(): Promise<void> {
     return;
   }
 
-  const vault = await open();
+  const cfg = config();
 
   if (args.has('--check')) {
+    const vault = await open(cfg);
     const accounts = await vault.listAccounts();
     process.stderr.write(`tgcerber-mcp: ${vault.organization.name} (${vault.organization.orgId}) — ${accounts.length} readable account(s)\n`);
     for (const a of accounts) process.stderr.write(`  ${a.name}  ${a.phoneNumber}  ${a.account}  ${describeArchive(a)}\n`);
     return;
   }
 
+  // Answer the client first and open the archive behind it: a large organization's bundle takes the
+  // server a minute to assemble, longer than an MCP client waits for a server to start (Claude Code
+  // gives up after 30 s). Tool calls wait for the open; if it fails, they answer with why.
+  const vault = open(cfg);
+  vault.then(
+    v => process.stderr.write(`tgcerber-mcp: serving ${v.accounts.length} account(s) of ${v.organization.name} over stdio\n`),
+    error => process.stderr.write(`tgcerber-mcp: cannot open the archive: ${error instanceof Error ? error.message : String(error)}\n`),
+  );
   const server = createServer(vault, VERSION);
   await server.connect(new StdioServerTransport());
-  process.stderr.write(`tgcerber-mcp: serving ${vault.accounts.length} account(s) of ${vault.organization.name} over stdio\n`);
+  process.stderr.write('tgcerber-mcp: connected over stdio, opening the archive\n');
 }
 
 main().catch(error => fail(error instanceof Error ? error.message : String(error)));
