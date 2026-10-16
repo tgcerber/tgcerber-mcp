@@ -396,12 +396,41 @@ const SEARCH_BUDGET_MS = 20_000;
 const DEFAULT_REFRESH_MS = 30_000;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 
-export async function fetchBundle(archiveUrl: string, token: string): Promise<Bundle> {
-  const res = await fetch(archiveUrl, { headers: { authorization: `Bearer ${token}` } });
-  if (!res.ok) {
-    throw new Error(`Archive request failed: HTTP ${res.status} ${await res.text().catch(() => '')}`.trim());
+const FETCH_ATTEMPTS = 3;
+
+/**
+ * GET a JSON body, retrying a dropped connection or a 5xx/429 a couple of times. S3 (and the TLS
+ * proxies some antivirus products put in front of it) closes a keep-alive socket now and then:
+ * opening a large archive 32 objects at a time meets one every few hundred requests, and without a
+ * retry that single socket failed the whole open with a bare "fetch failed". `fail` builds the error
+ * for a status that is not retried.
+ */
+async function getJson<T>(url: string, init: RequestInit | undefined, fail: (res: Response) => Promise<Error>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const res = await fetch(url, init);
+      if (res.ok) return (await res.json()) as T;
+      if ((res.status >= 500 || res.status === 429) && attempt < FETCH_ATTEMPTS) {
+        await res.body?.cancel().catch(() => {});
+      } else {
+        throw await fail(res);
+      }
+    } catch (error) {
+      // fetch() and a body cut off mid-read both reject with a TypeError; anything else is final.
+      if (!(error instanceof TypeError) || attempt >= FETCH_ATTEMPTS) throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, 500 * attempt));
   }
-  const bundle = (await res.json()) as Bundle;
+}
+
+const objectFetchFailed = async (res: Response): Promise<Error> => new Error(`Archive object fetch failed: HTTP ${res.status}`);
+
+export async function fetchBundle(archiveUrl: string, token: string): Promise<Bundle> {
+  const bundle = await getJson<Bundle>(
+    archiveUrl,
+    { headers: { authorization: `Bearer ${token}` } },
+    async res => new Error(`Archive request failed: HTTP ${res.status} ${await res.text().catch(() => '')}`.trim()),
+  );
   if ((bundle?.v !== 1 && bundle?.v !== 2) || !bundle.key?.publicKeyB64 || !Array.isArray(bundle.accounts)) {
     throw new Error('The archive endpoint returned something that is not a TG Cerber bundle.');
   }
@@ -882,9 +911,7 @@ export class Vault {
     }
     const url = acc.objects[mediaKey];
     if (!url) throw new NotFoundError(`The file of message ${msgId} is not in this bundle; restart the bridge to fetch a fresh one.`);
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`Archive object fetch failed: HTTP ${res.status}`);
-    const body = (await res.json()) as { envelope?: MediaEnvelope };
+    const body = await getJson<{ envelope?: MediaEnvelope }>(url, undefined, objectFetchFailed);
     if (!body?.envelope) throw new Error('Archive object is not a sealed file.');
     const bytes = openMedia(body.envelope, this.pub, this.priv, mediaKey);
     const mimeType = record.mimeType ?? sniffMime(bytes) ?? 'application/octet-stream';
@@ -1061,9 +1088,7 @@ export class Vault {
   }
 
   private async openJson<T>(url: string): Promise<T> {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`Archive object fetch failed: HTTP ${res.status}`);
-    const body = (await res.json()) as { sealedB64?: string };
+    const body = await getJson<{ sealedB64?: string }>(url, undefined, objectFetchFailed);
     if (!body?.sealedB64) throw new Error('Archive object is not a sealed message.');
     const sealed = sodium.from_base64(body.sealedB64, sodium.base64_variants.ORIGINAL);
     const opened = sodium.crypto_box_seal_open(sealed, this.pub, this.priv);
