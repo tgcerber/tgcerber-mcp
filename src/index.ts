@@ -19,7 +19,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer } from './server.js';
-import { Vault, WrongPasswordError, fetchBundle } from './vault.js';
+import { type AccountListing, Vault, WrongPasswordError, fetchBundle } from './vault.js';
 
 const VERSION: string = (createRequire(import.meta.url)('../package.json') as { version: string }).version;
 
@@ -49,18 +49,20 @@ function config(): { archiveUrl: string; token: string; password: string; refres
 }
 
 async function open({ archiveUrl, token, password, refreshMs }: ReturnType<typeof config>): Promise<Vault> {
+  const started = Date.now();
   const bundle = await fetchBundle(archiveUrl, token);
+  const fetchMs = Date.now() - started;
   try {
     // The bundle is fetched again while serving, so an archive that grows after the bridge started
     // — the live tap seals messages every few seconds — is read as it is now, not as it was.
-    return await Vault.open(bundle, password, { refetch: () => fetchBundle(archiveUrl, token), refreshMs });
+    return await Vault.open(bundle, password, { refetch: () => fetchBundle(archiveUrl, token), refreshMs, fetchMs });
   } catch (error) {
     if (error instanceof WrongPasswordError) throw new Error('wrong archive password');
     throw error;
   }
 }
 
-function describeArchive(a: { archive: import('./vault.js').ArchiveStatus | null; objects: number }): string {
+function describeArchive(a: AccountListing): string {
   const s = a.archive;
   if (!s) return `${a.objects} objects`;
   const parts = [`${s.messages} messages`, `${s.media} media`, `${Math.round(s.bytes / 1024 / 1024)} MB`];
@@ -70,6 +72,7 @@ function describeArchive(a: { archive: import('./vault.js').ArchiveStatus | null
     parts.push(`last message ${s.updatedAt}`);
   }
   if (s.liveArchive) parts.push('live');
+  if (a.notInBundle) parts.push(`${a.notInBundle} messages readable from the index only`);
   return parts.join(' · ');
 }
 
@@ -90,14 +93,14 @@ async function main(): Promise<void> {
         '  TGCERBER_TOKEN                 connection token from the console',
         '  TGCERBER_VAULT_PASSWORD        organization archive password',
         '  TGCERBER_VAULT_PASSWORD_FILE   or a file whose first line is the password',
-        '  TGCERBER_REFRESH_SECONDS       re-fetch the archive list this often while serving (default 30)',
+        '  TGCERBER_REFRESH_SECONDS       least seconds between re-fetches of the archive list while serving (default 30)',
         '',
         'Flags:',
         '  --check     verify the connection and password, print readable accounts, exit',
         '  --version   print the version',
         '',
-        'Tools served: list_accounts, list_folders, list_chats, get_chat_messages, search_messages,',
-        '              get_message_history, get_media',
+        'Tools served: list_accounts, list_folders, list_chats, list_topics, list_chat_members,',
+        '              get_chat_messages, search_messages, get_message_history, get_media',
         '',
       ].join('\n'),
     );
@@ -108,6 +111,7 @@ async function main(): Promise<void> {
 
   if (args.has('--check')) {
     const vault = await open(cfg);
+    await vault.warmUp();
     const accounts = await vault.listAccounts();
     process.stderr.write(`tgcerber-mcp: ${vault.organization.name} (${vault.organization.orgId}) — ${accounts.length} readable account(s)\n`);
     for (const a of accounts) process.stderr.write(`  ${a.name}  ${a.phoneNumber}  ${a.account}  ${describeArchive(a)}\n`);
@@ -119,7 +123,10 @@ async function main(): Promise<void> {
   // gives up after 30 s). Tool calls wait for the open; if it fails, they answer with why.
   const vault = open(cfg);
   vault.then(
-    v => process.stderr.write(`tgcerber-mcp: serving ${v.accounts.length} account(s) of ${v.organization.name} over stdio\n`),
+    v => {
+      process.stderr.write(`tgcerber-mcp: serving ${v.accounts.length} account(s) of ${v.organization.name} over stdio\n`);
+      void v.warmUp();
+    },
     error => process.stderr.write(`tgcerber-mcp: cannot open the archive: ${error instanceof Error ? error.message : String(error)}\n`),
   );
   const server = createServer(vault, VERSION);

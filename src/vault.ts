@@ -17,6 +17,7 @@
  * TG Cerber repository), so a prompt written against one mode works against the other.
  */
 import { createRequire } from 'node:module';
+import { type Intern, packEntries, withFold } from './packed-entry.js';
 import {
   autoDeleteView,
   type AutoDeleteView,
@@ -268,6 +269,7 @@ export interface MessageRecord {
   actionTitle?: string | null;
   topicId?: number | null;
   event?: ServiceEvent;
+  fromIndex?: boolean;
 }
 
 export interface ChatSummary {
@@ -376,6 +378,7 @@ export interface Message extends Partial<LastKnownIdentity> {
   deletedReason?: 'ttl' | 'manual' | 'unknown';
   edits?: number;
   editedAt?: string;
+  fromIndex?: true;
 }
 
 export interface MessagePage {
@@ -478,8 +481,21 @@ interface AccountState {
   stale: boolean;
   chats: Record<string, ChatMeta>;
   building: Promise<ManifestEntry[]> | null;
+  generation: number;
+  notInBundle: number | null;
   forums: Map<string, ForumData>;
   forumKeys: { entries: ManifestEntry[] | null; pointers: unknown; keys: Set<string> };
+}
+
+export interface AccountListing {
+  account: string;
+  name: string;
+  phoneNumber: string;
+  objects: number;
+  chats: number | null;
+  loading?: true;
+  notInBundle: number | null;
+  archive: (Omit<ArchiveStatus, 'messages' | 'media'> & { messages: number | null; media: number | null; sealedObjects?: number }) | null;
 }
 
 interface ForumData {
@@ -492,7 +508,33 @@ interface ForumData {
 const TOPIC_SERVICE_MAX = 1000;
 
 function freshState(account: Account): AccountState {
-  return { account, shards: new Map(), entries: null, stale: false, chats: {}, building: null, forums: new Map(), forumKeys: { entries: null, pointers: null, keys: new Set() } };
+  return {
+    account,
+    shards: new Map(),
+    entries: null,
+    stale: false,
+    chats: {},
+    building: null,
+    generation: 0,
+    notInBundle: null,
+    forums: new Map(),
+    forumKeys: { entries: null, pointers: null, keys: new Set() },
+  };
+}
+
+const LIST_ACCOUNTS_WAIT_MS = 15_000;
+const REFRESH_PER_FETCH = 5;
+
+function waitAtMost(work: Promise<unknown>, ms: number): Promise<void> {
+  return new Promise(resolve => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref();
+    const done = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    work.then(done, done);
+  });
 }
 
 export class Vault {
@@ -507,6 +549,14 @@ export class Vault {
   private readonly identities = new Map<number, { name: string | null; username: string | null; at: string | null }>();
   private fetchedAt = Date.now();
   private refreshing: Promise<void> | null = null;
+  private warming: Promise<void> | null = null;
+  private readonly strings = new Map<string, string>();
+  private readonly intern: Intern = value => {
+    const held = this.strings.get(value);
+    if (held !== undefined) return held;
+    this.strings.set(value, value);
+    return value;
+  };
 
   private constructor(
     private readonly pub: Uint8Array,
@@ -515,19 +565,40 @@ export class Vault {
     accounts: Account[],
     private readonly refetch: (() => Promise<Bundle>) | null,
     private readonly refreshMs: number,
+    private fetchMs: number,
   ) {
     for (const account of accounts) this.states.set(account.employeeId, freshState(account));
   }
 
-  /**
-   * Unwraps the key with the password. With `refetch`, the bundle is fetched again every
-   * `refreshMs` on use, so messages the archive sealed since the bridge started show up.
-   */
-  static async open(bundle: Bundle, password: string, opts: { refetch?: () => Promise<Bundle>; refreshMs?: number } = {}): Promise<Vault> {
+  /** Unwraps the key with the password. */
+  static async open(
+    bundle: Bundle,
+    password: string,
+    opts: { refetch?: () => Promise<Bundle>; refreshMs?: number; fetchMs?: number } = {},
+  ): Promise<Vault> {
     await sodium.ready;
     const priv = unwrap(bundle.key.wrappedPrivateKey, password);
     const pub = sodium.from_base64(bundle.key.publicKeyB64, sodium.base64_variants.ORIGINAL);
-    return new Vault(pub, priv, bundle.organization, bundle.accounts, opts.refetch ?? null, opts.refreshMs ?? DEFAULT_REFRESH_MS);
+    return new Vault(pub, priv, bundle.organization, bundle.accounts, opts.refetch ?? null, opts.refreshMs ?? DEFAULT_REFRESH_MS, opts.fetchMs ?? 0);
+  }
+
+  warmUp(): Promise<void> {
+    if (!this.warming) {
+      this.warming = (async () => {
+        const pending = [...this.states.values()].filter(s => !s.entries).sort((a, b) => a.account.manifests.length - b.account.manifests.length);
+        for (const state of pending) {
+          if (!this.states.has(state.account.employeeId)) continue;
+          try {
+            await this.entriesFor(state.account);
+          } catch (e) {
+            process.stderr.write(`tgcerber-mcp: could not load ${state.account.name}: ${e instanceof Error ? e.message : String(e)}\n`);
+          }
+        }
+      })().finally(() => {
+        this.warming = null;
+      });
+    }
+    return this.warming;
   }
 
   get accounts(): Account[] {
@@ -543,29 +614,31 @@ export class Vault {
    * than four times on a real account (test report 2026-09-16). Both numbers here now come from the
    * same aggregation `list_chats` uses; the server's raw count stays beside them as `sealedObjects`.
    */
-  async listAccounts(): Promise<
-    Array<{
-      account: string;
-      name: string;
-      phoneNumber: string;
-      objects: number;
-      chats: number;
-      archive: (ArchiveStatus & { sealedObjects?: number }) | null;
-    }>
-  > {
-    await this.maybeRefresh();
-    const out = [];
+  async listAccounts(opts: { waitMs?: number } = {}): Promise<AccountListing[]> {
+    this.maybeRefresh();
+    await waitAtMost(this.warmUp(), opts.waitMs ?? LIST_ACCOUNTS_WAIT_MS);
+    const out: AccountListing[] = [];
     for (const acc of this.accounts) {
-      const chats = await this.chatSummaries(acc);
+      const state = this.state(acc);
+      const row = acc.archive ?? null;
+      const base = { account: acc.employeeId, name: acc.name, phoneNumber: acc.phoneNumber, objects: Object.keys(acc.objects).length };
+      if (!state.entries) {
+        out.push({
+          ...base,
+          chats: null,
+          loading: true,
+          notInBundle: null,
+          archive: row ? { ...row, messages: null, media: null, sealedObjects: row.messages + row.media } : null,
+        });
+        continue;
+      }
+      const chats = this.chatSummaries(acc, state.entries);
       const messages = chats.reduce((sum, c) => sum + c.messages, 0);
       const media = chats.reduce((sum, c) => sum + c.media, 0);
-      const row = acc.archive ?? null;
       out.push({
-        account: acc.employeeId,
-        name: acc.name,
-        phoneNumber: acc.phoneNumber,
-        objects: Object.keys(acc.objects).length,
+        ...base,
         chats: chats.length,
+        notInBundle: state.notInBundle,
         archive: row ? { ...row, messages, media, sealedObjects: row.messages + row.media } : null,
       });
     }
@@ -573,7 +646,7 @@ export class Vault {
   }
 
   async listFolders(account?: string): Promise<Array<{ account: string; accountName: string; folder: string; chats: number }>> {
-    await this.maybeRefresh();
+    this.maybeRefresh();
     const out: Array<{ account: string; accountName: string; folder: string; chats: number }> = [];
     for (const acc of account ? [this.resolveAccount(account)] : this.accounts) {
       await this.entriesFor(acc);
@@ -587,11 +660,11 @@ export class Vault {
   }
 
   async listChats(account?: string, folder?: string, opts: { unreadOnly?: boolean } = {}): Promise<ChatSummary[]> {
-    await this.maybeRefresh();
+    this.maybeRefresh();
     const selected = account ? [this.resolveAccount(account)] : this.accounts;
     const out: ChatSummary[] = [];
     for (const acc of selected) {
-      for (const chat of await this.chatSummaries(acc)) {
+      for (const chat of this.chatSummaries(acc, await this.entriesFor(acc))) {
         if (folder && !chat.folders.some(f => f.toLowerCase() === folder.trim().toLowerCase())) continue;
         // A chat the owner marked unread by hand counts as unread even at zero, which is what the
         // mark is for; a chat whose read state was never observed is not claimed either way.
@@ -606,8 +679,7 @@ export class Vault {
    * One account's chats, aggregated. The single place a chat's counts are computed, so `list_chats`
    * and `list_accounts` cannot disagree about how many messages an archive holds.
    */
-  private async chatSummaries(acc: Account): Promise<ChatSummary[]> {
-    const entries = await this.entriesFor(acc);
+  private chatSummaries(acc: Account, entries: ManifestEntry[]): ChatSummary[] {
     const forums = this.forumKeys(acc, entries);
     const chatState = acc.chatState ?? {};
     const chats = new Map<
@@ -724,7 +796,7 @@ export class Vault {
     chat: string,
     opts: { limit: number; before?: string; after?: string; includeService?: boolean; includeDocumentText?: boolean; topic?: number },
   ): Promise<MessagePage> {
-    await this.maybeRefresh();
+    this.maybeRefresh();
     const acc = this.resolveAccount(account);
     const resolved = await this.resolveChat(acc, chat);
     const entries = await this.inTopic(acc, resolved, opts.topic);
@@ -733,7 +805,7 @@ export class Vault {
     const time = (e: ManifestEntry): number => (e.date ? Date.parse(e.date) || 0 : 0);
     const second = (e: ManifestEntry): number => Math.floor(time(e) / 1000);
     const limit = clamp(opts.limit, 1, 500);
-    const all = entries.filter(e => isMessage(e) || (opts.includeService && e.type === 'service')).sort(byTime);
+    const all = sortedByTime(entries.filter(e => isMessage(e) || (opts.includeService && e.type === 'service')));
     let scoped = all;
     if (!Number.isNaN(beforeMs)) scoped = scoped.filter(e => time(e) < beforeMs);
     if (!Number.isNaN(afterMs)) scoped = scoped.filter(e => time(e) > afterMs);
@@ -753,7 +825,7 @@ export class Vault {
     }
     const oldestAt = picked.length ? time(picked[0]!) : 0;
     const newestAt = picked.length ? time(picked[picked.length - 1]!) : 0;
-    const records = await mapLimit(picked, e => this.recordFor(acc, e.msgKey));
+    const records = await mapLimit(picked, e => this.recordOrIndex(acc, e));
     const messages = await this.withTopics(acc, records.flatMap((r, i) => (r ? [this.toMessage(acc, picked[i]!, r, opts.includeDocumentText)] : [])));
     const oldest = picked[0];
     const newest = picked[picked.length - 1];
@@ -763,7 +835,7 @@ export class Vault {
   }
 
   async listTopics(account: string, chat: string): Promise<TopicListing> {
-    await this.maybeRefresh();
+    this.maybeRefresh();
     const acc = this.resolveAccount(account);
     const { key, entries } = await this.resolveChat(acc, chat);
     const all = await this.entriesFor(acc);
@@ -804,7 +876,7 @@ export class Vault {
     query: string,
     opts: { account?: string; chat?: string; folder?: string; sender?: string; before?: string; after?: string; includeService?: boolean; includeDocumentText?: boolean; topic?: number; limit: number },
   ): Promise<SearchResult> {
-    await this.maybeRefresh();
+    this.maybeRefresh();
     const needle = query.trim().toLowerCase();
     if (!needle) throw new NotFoundError('search_messages: "query" must not be empty');
     if (opts.topic !== undefined && !opts.chat) throw new NotFoundError('search_messages: "topic" needs "chat" — a topic id means something only inside one forum chat.');
@@ -840,22 +912,22 @@ export class Vault {
         scanned += 1;
         const where = matchManifest(e, needle);
         if (where) {
-          const record = await this.recordFor(acc, e.msgKey);
+          const record = await this.recordOrIndex(acc, e);
           if (record) hits.push({ ...this.toMessage(acc, e, record, opts.includeDocumentText), matchedIn: where.in, snippet: where.snippet });
           continue;
         }
         if (e.more) needRecord.push(e);
       }
 
-      needRecord.sort(byTime).reverse();
+      const newestFirst = sortedByTime(needRecord).reverse();
       let index = 0;
       const worker = async (): Promise<void> => {
-        while (index < needRecord.length) {
+        while (index < newestFirst.length) {
           if (Date.now() > deadline) {
             partial = true;
             return;
           }
-          const e = needRecord[index++]!;
+          const e = newestFirst[index++]!;
           const record = await this.recordFor(acc, e.msgKey);
           if (e.text === undefined) scanned += 1;
           if (!record) continue;
@@ -864,7 +936,7 @@ export class Vault {
           if (where) hits.push({ ...this.toMessage(acc, e, record, opts.includeDocumentText), matchedIn: where.in, snippet: where.snippet });
         }
       };
-      await Promise.all(Array.from({ length: Math.min(FETCH_CONCURRENCY, needRecord.length) }, worker));
+      await Promise.all(Array.from({ length: Math.min(FETCH_CONCURRENCY, newestFirst.length) }, worker));
       if (partial) break;
     }
     hits.sort((a, b) => Date.parse(b.date ?? '') - Date.parse(a.date ?? ''));
@@ -885,12 +957,12 @@ export class Vault {
   }
 
   async getMessageHistory(account: string, chat: string, msgId: number): Promise<MessageHistory> {
-    await this.maybeRefresh();
+    this.maybeRefresh();
     const acc = this.resolveAccount(account);
     const { entries } = await this.resolveChat(acc, chat);
     const entry = await this.entryByMsgId(acc, entries, msgId);
     const current = await this.recordFor(acc, entry.msgKey);
-    if (!current) throw new NotFoundError(`Message ${msgId} could not be opened.`);
+    if (!current) throw this.unreadable(acc, entry, msgId);
     const olders = await mapLimit(entry.versions ?? [], v => this.recordFor(acc, v.msgKey));
     const versions = olders.flatMap(r =>
       r ? [{ text: r.text ?? '', capturedAt: r.capturedAt ?? null, editDate: r.editDate ?? null, ...(r.mediaType ? { media: mediaInfo(r) } : {}) }] : [],
@@ -912,7 +984,7 @@ export class Vault {
    * to it, earlier snapshots and leave/removal rows give `former`.
    */
   async listChatMembers(account: string, chat: string): Promise<ChatMembers> {
-    await this.maybeRefresh();
+    this.maybeRefresh();
     const acc = this.resolveAccount(account);
     const { key, entries } = await this.resolveChat(acc, chat);
     const meta = this.state(acc).chats[key];
@@ -921,7 +993,7 @@ export class Vault {
     if (type === 'user' || type === 'bot') throw new NotFoundError(`"${title}" is a private chat; list_chat_members is for groups and supergroups.`);
     if (type === 'channel') throw new NotFoundError(`"${title}" is a broadcast channel; subscriber lists are not archived (Telegram shows them to admins only).`);
 
-    const snapshotEntries = entries.filter(e => e.type === 'members').sort(byTime);
+    const snapshotEntries = sortedByTime(entries.filter(e => e.type === 'members'));
     const snapshots = (await mapLimit(snapshotEntries.slice(-30), e => this.recordFor(acc, e.msgKey) as Promise<MembersSnapshot | null>)).filter(
       (s): s is MembersSnapshot => Boolean(s && Array.isArray(s.members)),
     );
@@ -932,7 +1004,7 @@ export class Vault {
     const capturedAt = latest?.capturedAt ?? null;
     const capturedMs = capturedAt ? Date.parse(capturedAt) : Number.NEGATIVE_INFINITY;
 
-    const serviceEntries = entries.filter(e => e.type === 'service').sort(byTime);
+    const serviceEntries = sortedByTime(entries.filter(e => e.type === 'service'));
     const serviceRecords = await mapLimit(serviceEntries, e => this.recordFor(acc, e.msgKey));
     const events: Array<{ record: MessageRecord; event: ServiceEvent; ms: number }> = [];
     serviceRecords.forEach((r, i) => {
@@ -1010,12 +1082,12 @@ export class Vault {
   }
 
   async getMedia(account: string, chat: string, msgId: number): Promise<MediaContent> {
-    await this.maybeRefresh();
+    this.maybeRefresh();
     const acc = this.resolveAccount(account);
     const { entries } = await this.resolveChat(acc, chat);
     const entry = await this.entryByMsgId(acc, entries, msgId);
     const record = await this.recordFor(acc, entry.msgKey);
-    if (!record) throw new NotFoundError(`Message ${msgId} could not be opened.`);
+    if (!record) throw this.unreadable(acc, entry, msgId);
     const message = (await this.withTopics(acc, [this.toMessage(acc, entry, record)]))[0]!;
     if (!record.mediaType) throw new NotFoundError(`Message ${msgId} carries no file.`);
     const info = mediaInfo(record);
@@ -1176,39 +1248,47 @@ export class Vault {
     return state;
   }
 
-  /** Fetches the bundle again when the last one is older than `refreshMs`; one fetch at a time. */
-  private async maybeRefresh(): Promise<void> {
-    if (!this.refetch || Date.now() - this.fetchedAt < this.refreshMs) return;
-    if (!this.refreshing) {
-      this.refreshing = (async () => {
-        try {
-          const bundle = await this.refetch!();
-          for (const account of bundle.accounts) {
-            const state = this.states.get(account.employeeId);
-            if (state) {
-              state.account = account;
-              state.stale = true; // the open shard may have grown; rebuilt from cached shards plus one fetch
-            } else {
-              this.states.set(account.employeeId, freshState(account));
-            }
+  private maybeRefresh(): void {
+    const every = Math.max(this.refreshMs, this.fetchMs * REFRESH_PER_FETCH);
+    if (!this.refetch || this.refreshing || Date.now() - this.fetchedAt < every) return;
+    const started = Date.now();
+    this.refreshing = (async () => {
+      try {
+        const bundle = await this.refetch!();
+        this.fetchMs = Date.now() - started;
+        for (const account of bundle.accounts) {
+          const state = this.states.get(account.employeeId);
+          if (state) {
+            state.account = account;
+            state.stale = true; // the open shard may have grown; rebuilt from cached shards plus one fetch
+            state.generation += 1;
+          } else {
+            this.states.set(account.employeeId, freshState(account));
           }
-          for (const id of [...this.states.keys()]) {
-            if (!bundle.accounts.some(a => a.employeeId === id)) this.states.delete(id);
-          }
-        } catch (e) {
-          process.stderr.write(`tgcerber-mcp: refresh failed, serving the previous view: ${e instanceof Error ? e.message : String(e)}\n`);
-        } finally {
-          this.fetchedAt = Date.now();
-          this.refreshing = null;
         }
-      })();
-    }
-    await this.refreshing;
+        for (const id of [...this.states.keys()]) {
+          if (!bundle.accounts.some(a => a.employeeId === id)) this.states.delete(id);
+        }
+        void this.warmUp();
+      } catch (e) {
+        process.stderr.write(`tgcerber-mcp: refresh failed, serving the previous view: ${e instanceof Error ? e.message : String(e)}\n`);
+      } finally {
+        this.fetchedAt = Date.now();
+        this.refreshing = null;
+      }
+    })();
   }
 
   private async entriesFor(acc: Account): Promise<ManifestEntry[]> {
     const state = this.state(acc);
-    if (state.entries && !state.stale) return state.entries;
+    if (!state.entries) return this.rebuild(state);
+    if (state.stale && !state.building) {
+      this.rebuild(state).catch(e => process.stderr.write(`tgcerber-mcp: could not refresh ${state.account.name}, serving the previous view: ${e instanceof Error ? e.message : String(e)}\n`));
+    }
+    return state.entries;
+  }
+
+  private rebuild(state: AccountState): Promise<ManifestEntry[]> {
     if (!state.building) {
       state.building = this.buildEntries(state).finally(() => {
         state.building = null;
@@ -1218,16 +1298,23 @@ export class Vault {
   }
 
   private async buildEntries(state: AccountState): Promise<ManifestEntry[]> {
+    const started = Date.now();
+    const generation = state.generation;
+    const first = state.entries === null;
     const acc = state.account;
     const urls = acc.manifests;
+    const keys = urls.map(keyOf);
     const shards = await mapLimit(urls, async (url, i) => {
-      const key = keyOf(url);
+      const key = keys[i]!;
       const cached = i !== urls.length - 1 ? state.shards.get(key) : undefined;
       if (cached) return cached;
-      const shard = await this.openJson<ManifestShard>(url);
+      const opened = await this.openJson<ManifestShard>(url);
+      const shard: ManifestShard = { objects: packEntries(opened?.objects ?? [], this.intern), chats: opened?.chats ?? {} };
       state.shards.set(key, shard);
       return shard;
     });
+    const listed = new Set(keys);
+    for (const key of state.shards.keys()) if (!listed.has(key)) state.shards.delete(key);
     const all = shards.flatMap(s => s?.objects ?? []);
     const chats: Record<string, ChatMeta> = {};
     for (const s of shards) {
@@ -1256,9 +1343,19 @@ export class Vault {
     for (const e of all) this.noteIdentity(e.senderId, e.sender, e.senderUsername, e.date);
 
     await this.learnLegacyIds(acc, all);
-    state.entries = foldVersions(all, e => deletedInChat.get(`${e.chatId}:${e.msgId}`) ?? (e.msgId != null ? deletedAnywhere.get(e.msgId) : undefined) ?? null);
-    state.stale = false;
-    return state.entries;
+    const anyDeleted = deletedInChat.size > 0 || deletedAnywhere.size > 0;
+    const entries = foldVersions(all, e =>
+      anyDeleted ? (deletedInChat.get(`${e.chatId}:${e.msgId}`) ?? (e.msgId != null ? deletedAnywhere.get(e.msgId) : undefined) ?? null) : null,
+    );
+    let notInBundle = 0;
+    for (const e of entries) if (isMessage(e) && !acc.objects[e.msgKey]) notInBundle += 1;
+    state.entries = entries;
+    state.notInBundle = notInBundle;
+    state.stale = state.generation !== generation;
+    if (first) {
+      process.stderr.write(`tgcerber-mcp: ${acc.name}: ${entries.length} archive entries ready in ${((Date.now() - started) / 1000).toFixed(1)} s\n`);
+    }
+    return entries;
   }
 
   /** Legacy entries (no `msgId` on the manifest) in a chat the sweep has re-sealed: learn their ids from the records so they fold. */
@@ -1281,10 +1378,47 @@ export class Vault {
     let pending = this.records.get(msgKey);
     if (!pending) {
       const url = this.state(acc).account.objects[msgKey];
-      pending = url ? this.openJson<MessageRecord>(url).catch(() => null) : Promise.resolve(null);
+      if (!url) return Promise.resolve(null);
+      pending = this.openJson<MessageRecord>(url).catch(() => {
+        this.records.delete(msgKey);
+        return null;
+      });
       this.records.set(msgKey, pending);
     }
     return pending;
+  }
+
+  private async recordOrIndex(acc: Account, e: ManifestEntry): Promise<MessageRecord | null> {
+    const record = await this.recordFor(acc, e.msgKey);
+    if (record || e.text === undefined) return record;
+    return {
+      chatId: e.chatId,
+      chatTitle: e.chatTitle,
+      chatType: e.chatType,
+      msgId: e.msgId ?? null,
+      date: e.date ?? null,
+      type: e.type,
+      text: e.text ?? '',
+      sender: e.sender ?? null,
+      senderId: e.senderId,
+      senderUsername: e.senderUsername,
+      outgoing: e.outgoing,
+      editDate: e.editDate,
+      topicId: e.topicId,
+      ...(e.mediaType
+        ? { mediaType: e.mediaType, ...(e.mediaKey ? { mediaKey: e.mediaKey } : {}), ...(e.fileName !== undefined ? { fileName: e.fileName } : {}) }
+        : {}),
+      fromIndex: true,
+    };
+  }
+
+  private unreadable(acc: Account, e: ManifestEntry, msgId: number): NotFoundError {
+    if (acc.objects[e.msgKey]) return new NotFoundError(`Message ${msgId} could not be opened.`);
+    return new NotFoundError(
+      `Message ${msgId} is in the archive index, but the server handed this bridge no link to its sealed record: for a large account it ` +
+        'hands out links to the newest objects only. get_chat_messages and search_messages return its text from the index (fromIndex: true); ' +
+        'its edit history and its file cannot be read through this bridge.',
+    );
   }
 
   private async openJson<T>(url: string): Promise<T> {
@@ -1326,6 +1460,7 @@ export class Vault {
       ...(knownTopic(r.topicId, e.topicId) !== null ? { topicId: knownTopic(r.topicId, e.topicId) } : {}),
       ...(r.mediaType ? { mediaType: r.mediaType, media: mediaInfo(r, includeDocumentText) } : {}),
       ...(r.event ? { event: r.event } : {}),
+      ...(r.fromIndex ? { fromIndex: true as const } : {}),
       ...(e.deletedAt
         ? {
             deletedAt: e.deletedAt,
@@ -1468,9 +1603,12 @@ export function keyOf(url: string): string {
   }
 }
 
-function byTime(a: ManifestEntry, b: ManifestEntry): number {
+function sortedByTime(entries: ManifestEntry[]): ManifestEntry[] {
   const at = (e: ManifestEntry): number => (e.date ? Date.parse(e.date) || Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER);
-  return at(a) - at(b) || a.msgKey.localeCompare(b.msgKey);
+  return entries
+    .map(e => ({ e, at: at(e), key: e.msgKey }))
+    .sort((a, b) => a.at - b.at || a.key.localeCompare(b.key))
+    .map(k => k.e);
 }
 
 /** Same rule as the server's reader: an original never supersedes; equal known edit times are one version. */
@@ -1480,27 +1618,29 @@ export function sameVersion(current: ManifestEntry, next: ManifestEntry): boolea
 }
 
 export function foldVersions(all: ManifestEntry[], deletedAt: (e: ManifestEntry) => string | null): ManifestEntry[] {
-  const at = new Map<string, number>();
+  const at = new Map<string, Map<number, number>>();
   const out: ManifestEntry[] = [];
   for (const entry of all) {
     if (entry.type === 'deletion') continue;
     if (entry.msgId == null) {
-      out.push({ ...entry, deletedAt: null });
+      out.push(entry);
       continue;
     }
-    const key = `${chatKey(entry)}:${entry.msgId}`;
-    const index = at.get(key);
+    const chat = chatKey(entry);
+    let inChat = at.get(chat);
+    if (!inChat) at.set(chat, (inChat = new Map()));
+    const index = inChat.get(entry.msgId);
     if (index === undefined) {
-      at.set(key, out.length);
-      out.push({ ...entry, deletedAt: deletedAt(entry), versions: [] });
+      inChat.set(entry.msgId, out.length);
+      const gone = deletedAt(entry);
+      out.push(gone ? withFold(entry, gone, undefined) : entry);
       continue;
     }
     const current = out[index]!;
     if (sameVersion(current, entry)) {
-      out[index] = { ...entry, deletedAt: current.deletedAt, versions: current.versions };
+      out[index] = withFold(entry, current.deletedAt, current.versions);
     } else {
-      const { versions, ...older } = current;
-      out[index] = { ...entry, deletedAt: current.deletedAt, versions: [...(versions ?? []), older] };
+      out[index] = withFold(entry, current.deletedAt, [...(current.versions ?? []), withFold(current, current.deletedAt, undefined)]);
     }
   }
   return out;

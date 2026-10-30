@@ -93,6 +93,9 @@ objects[leftKey] = seal({
 });
 entries.push({ msgKey: leftKey, mediaKey: null, type: 'service', chatTitle: 'Partners chat', chatId: 99, chatType: 'group', date: '2026-09-02T11:00:00Z', msgId: 6, text: 'Quiet Quentin left the group', sender: 'Quiet Quentin' });
 
+// A message the index lists but whose sealed record the server left out of the bundle, as it does past the
+// newest objects of a large account: it must come back from the index, not vanish.
+entries.push({ msgKey: 'org/o/emp/e/msg/gap.json', mediaKey: null, type: 'text', chatTitle: 'Old ledger', chatId: 55, chatType: 'user', date: '2026-08-01T08:00:00Z', msgId: 70, text: 'Ledger closed for July.', sender: 'Nina', senderId: 9, mediaType: null, fileName: null, editDate: null, more: false });
 const manifestKey = 'org/o/emp/e/manifests/0.json';
 objects[manifestKey] = seal({
   v: 1,
@@ -220,6 +223,9 @@ const session = await run([], {}, [
   { jsonrpc: '2.0', id: 23, method: 'tools/call', params: { name: 'search_messages', arguments: { query: 'note', topic: 10 } } },
   { jsonrpc: '2.0', id: 24, method: 'tools/call', params: { name: 'search_messages', arguments: { query: 'note', chat: '-100', topic: 10 } } },
   { jsonrpc: '2.0', id: 25, method: 'tools/call', params: { name: 'get_chat_messages', arguments: { account: 'e', chat: 'david', limit: 1 } } },
+  { jsonrpc: '2.0', id: 26, method: 'tools/call', params: { name: 'get_chat_messages', arguments: { account: 'e', chat: '55', limit: 10 } } },
+  { jsonrpc: '2.0', id: 27, method: 'tools/call', params: { name: 'get_message_history', arguments: { account: 'e', chat: '55', msgId: 70 } } },
+  { jsonrpc: '2.0', id: 28, method: 'tools/call', params: { name: 'search_messages', arguments: { query: 'ledger closed' } } },
 ]);
 const replies = Object.fromEntries(
   session.out
@@ -240,9 +246,9 @@ const payload = id => JSON.parse(replies[id]?.result?.content?.[0]?.text ?? 'nul
 check('initialize is answered', Boolean(replies[1]?.result?.serverInfo), JSON.stringify(replies[1]));
 check('nine tools are listed', replies[2]?.result?.tools?.length === 9 && replies[2].result.tools.some(t => t.name === 'list_topics'), JSON.stringify(replies[2]?.result?.tools?.map(t => t.name)));
 const search = payload(3);
-check('search finds the contract message and says what it scanned', search?.hits?.length === 1 && /contract/.test(search.hits[0].text) && search.hits[0].matchedIn === 'text' && search.scanned === 8 && search.partial === false, JSON.stringify(search));
+check('search finds the contract message and says what it scanned', search?.hits?.length === 1 && /contract/.test(search.hits[0].text) && search.hits[0].matchedIn === 'text' && search.scanned === 9 && search.partial === false, JSON.stringify(search));
 const chats = payload(4);
-check('chats are listed newest first, with folders, completeness and member counts', Array.isArray(chats) && chats.length === 3 && chats[0].title === 'Partners chat' && chats[0].folders[0] === 'Partners' && chats[0].historyComplete === false && chats[1].historyComplete === true && chats[0].members === 3 && chats[0].messages === 3 && chats[1].members === null, JSON.stringify(chats));
+check('chats are listed newest first, with folders, completeness and member counts', Array.isArray(chats) && chats.length === 4 && chats[0].title === 'Partners chat' && chats[0].folders[0] === 'Partners' && chats[0].historyComplete === false && chats[1].historyComplete === true && chats[0].members === 3 && chats[0].messages === 3 && chats[1].members === null, JSON.stringify(chats));
 const thread = payload(5)?.messages;
 check('a chat is read in order, with edits folded', Array.isArray(thread) && thread.length === 2 && thread[0].msgId === 1 && thread[1].msgId === 2 && thread[1].edits === 1 && /tomorrow/.test(thread[1].text), JSON.stringify(thread));
 check('an account fragment is refused', replies[6]?.result?.isError === true && /No account matching "alex"/.test(replies[6]?.result?.content?.[0]?.text ?? ''), JSON.stringify(replies[6]?.result));
@@ -256,7 +262,7 @@ const folders = payload(10);
 check('folders are listed', Array.isArray(folders) && folders.length === 1 && folders[0].folder === 'Partners' && folders[0].chats === 1, JSON.stringify(folders));
 check('limit 0 is refused by the schema', replies[11]?.error?.code === -32602 || replies[11]?.result?.isError === true, JSON.stringify(replies[11]));
 const accounts = payload(12);
-check('accounts carry the archive state', accounts?.[0]?.archive?.messages === 8 && accounts[0].archive.liveArchive === true, JSON.stringify(accounts));
+check('accounts carry the archive state', accounts?.[0]?.archive?.messages === 9 && accounts[0].notInBundle === 1 && accounts[0].loading === undefined && accounts[0].archive.liveArchive === true, JSON.stringify(accounts));
 const members = payload(13);
 check(
   'a group lists its members, the silent one included, and applies the leave seen after the snapshot',
@@ -326,5 +332,10 @@ check('search refuses topic without chat', replies[23]?.result?.isError === true
 check('search inside one topic', JSON.stringify(payload(24)?.hits?.map(h => [h.msgId, h.topicTitle]).sort()) === '[[11,"Design"],[20,"Design"]]', JSON.stringify(payload(24)));
 const paged = payload(25);
 check('a page says whether there is more and where to continue', paged?.count === 1 && paged.more === true && paged.nextBefore === '2026-09-01T14:07:00Z' && paged.nextAfter === null, JSON.stringify(paged));
+const gap = payload(26)?.messages;
+check('a message missing from the bundle is read from the index, marked fromIndex', gap?.length === 1 && gap[0].msgId === 70 && gap[0].text === 'Ledger closed for July.' && gap[0].sender === 'Nina' && gap[0].fromIndex === true, JSON.stringify(payload(26)));
+check('its history is refused with the reason', replies[27]?.result?.isError === true && /no link to its sealed record/.test(replies[27]?.result?.content?.[0]?.text ?? ''), JSON.stringify(replies[27]?.result));
+const gapSearch = payload(28);
+check('search finds it in the index', gapSearch?.hits?.length === 1 && gapSearch.hits[0].fromIndex === true && gapSearch.hits[0].matchedIn === 'text', JSON.stringify(gapSearch));
 
 process.exit(failures ? 1 : 0);
