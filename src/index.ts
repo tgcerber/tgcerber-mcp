@@ -118,20 +118,28 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Answer the client first and open the archive behind it: a large organization's bundle takes the
-  // server a minute to assemble, longer than an MCP client waits for a server to start (Claude Code
-  // gives up after 30 s). Tool calls wait for the open; if it fails, they answer with why.
-  const vault = open(cfg);
-  vault.then(
-    v => {
-      process.stderr.write(`tgcerber-mcp: serving ${v.accounts.length} account(s) of ${v.organization.name} over stdio\n`);
-      void v.warmUp();
-    },
-    error => process.stderr.write(`tgcerber-mcp: cannot open the archive: ${error instanceof Error ? error.message : String(error)}\n`),
-  );
+  let opening: Promise<Vault> | null = null;
+  const vault = (): Promise<Vault> => {
+    if (!opening) {
+      process.stderr.write('tgcerber-mcp: opening the archive\n');
+      const attempt = open(cfg);
+      opening = attempt;
+      attempt.then(
+        v => {
+          process.stderr.write(`tgcerber-mcp: serving ${v.accounts.length} account(s) of ${v.organization.name} over stdio\n`);
+          void v.warmUp();
+        },
+        error => {
+          process.stderr.write(`tgcerber-mcp: cannot open the archive: ${error instanceof Error ? error.message : String(error)}\n`);
+          if (opening === attempt) opening = null;
+        },
+      );
+    }
+    return opening;
+  };
   const server = createServer(vault, VERSION);
   await server.connect(new StdioServerTransport());
-  process.stderr.write('tgcerber-mcp: connected over stdio, opening the archive\n');
+  process.stderr.write('tgcerber-mcp: connected over stdio; the archive opens on the first tool call\n');
 }
 
 main().catch(error => fail(error instanceof Error ? error.message : String(error)));

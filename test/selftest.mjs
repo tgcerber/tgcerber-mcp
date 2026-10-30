@@ -112,6 +112,7 @@ function sealMedia(plaintext, objectId) {
   return { v: 1, sealedFileKey: b64(sodium.crypto_box_seal(fileKey, keypair.publicKey)), header: b64(header), chunks: [b64(chunk)] };
 }
 
+let bundleFetches = 0;
 const server = createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const json = value => {
@@ -119,6 +120,7 @@ const server = createServer((req, res) => {
     res.end(JSON.stringify(value));
   };
   if (url.pathname === '/archive') {
+    bundleFetches += 1;
     if (req.headers.authorization !== `Bearer ${TOKEN}`) {
       res.writeHead(401, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ message: 'bad token' }));
@@ -195,6 +197,15 @@ check('wrong password is refused', wrongPassword.code === 1 && /wrong archive pa
 
 const badToken = await run(['--check'], { TGCERBER_TOKEN: 'bad' });
 check('bad token is refused', badToken.code === 1 && /HTTP 401/.test(badToken.err), badToken.err.trim());
+
+// Every Claude session starts its own bridge: one that is never asked anything must not download the archive.
+const fetchesBeforeIdle = bundleFetches;
+const idle = await run([], {}, [
+  { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'selftest', version: '0' } } },
+  { jsonrpc: '2.0', method: 'notifications/initialized' },
+  { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+]);
+check('a bridge that is only listed never downloads the archive', bundleFetches === fetchesBeforeIdle && /tools/.test(idle.out), `${bundleFetches - fetchesBeforeIdle} fetches`);
 
 const session = await run([], {}, [
   { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'selftest', version: '0' } } },
