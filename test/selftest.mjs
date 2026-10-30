@@ -43,6 +43,10 @@ const messages = [
   { chatId: 99, chatTitle: 'Partners chat', chatType: 'group', msgId: 3, date: '2026-09-02T09:00:00Z', type: 'text', text: 'Quarterly numbers attached.', sender: 'Nina', senderId: 9 },
   { chatId: 99, chatTitle: 'Partners chat', chatType: 'group', msgId: 4, date: '2026-09-02T09:01:00Z', type: 'photo', text: 'the chart', sender: 'Nina', senderId: 9, media: { mediaType: 'photo', mimeType: 'image/png', bytes: PNG } },
   { chatId: 99, chatTitle: 'Partners chat', chatType: 'group', msgId: 5, date: '2026-09-02T09:02:00Z', type: 'document', text: '', sender: 'Nina', senderId: 9, media: { mediaType: 'document', fileName: 'q3.txt', mimeType: 'text/plain', bytes: sodium.from_string('Revenue grew 12 percent in Q3.') }, documentText: 'Revenue grew 12 percent in Q3.' },
+  { chatId: -100, chatTitle: 'Team forum', chatType: 'chat', msgId: 10, date: '2026-08-01T09:00:00Z', type: 'service', text: 'Nina created the topic "Design"', sender: 'Nina', senderId: 9, action: 'topic_created', actionTitle: 'Design', event: { kind: 'topic_created', title: 'Design' } },
+  { chatId: -100, chatTitle: 'Team forum', chatType: 'chat', msgId: 11, date: '2026-08-01T09:01:00Z', type: 'text', text: 'old design note', sender: 'Nina', senderId: 9 },
+  { chatId: -100, chatTitle: 'Team forum', chatType: 'chat', msgId: 12, date: '2026-08-01T09:02:00Z', type: 'text', text: 'old note nobody placed', sender: 'Nina', senderId: 9 },
+  { chatId: -100, chatTitle: 'Team forum', chatType: 'chat', msgId: 20, date: '2026-08-02T09:00:00Z', type: 'text', text: 'new design note', sender: 'Nina', senderId: 9, topicId: 10 },
 ];
 const objects = {};
 const entries = messages.map((m, i) => {
@@ -61,6 +65,7 @@ const entries = messages.map((m, i) => {
   objects[msgKey] = seal(record);
   const entry = { msgKey, mediaKey, type: m.type, chatTitle: m.chatTitle, chatId: m.chatId, chatType: m.chatType, date: m.date, msgId: m.msgId };
   if (!legacy) Object.assign(entry, { text: m.text, sender: m.sender, mediaType: media?.mediaType ?? null, fileName: media?.fileName ?? null, editDate: m.editDate ?? null, more: Boolean(m.documentText) });
+  if (m.topicId !== undefined) entry.topicId = m.topicId;
   return entry;
 });
 // A group's member list as the sweep seals it (2026-09-15), and a readable service row after it.
@@ -130,6 +135,7 @@ const server = createServer((req, res) => {
           objects: Object.fromEntries(Object.keys(objects).filter(k => k !== manifestKey).map(k => [k, urlFor(k)])),
           coverage: { '42': { complete: true }, '99': { complete: false } },
           telegramUserId: '7',
+          forums: { '-100': { backfilled: false, topicsKey: null, topicIds: { '10': [11, 9] } } },
           chatState: {
             '99': { at: '2026-09-16T10:00:00.000Z', ttl: 86400, unread: 0, policy: 'textOnly', policyFrom: 'auto' },
             '42': { at: '2026-09-16T10:00:00.000Z', ttl: 0, unread: 2, mentions: 1, lastReadIn: 1, lastReadOut: 2 },
@@ -206,6 +212,14 @@ const session = await run([], {}, [
   { jsonrpc: '2.0', id: 15, method: 'tools/call', params: { name: 'list_chat_members', arguments: { account: 'e', chat: '42' } } },
   { jsonrpc: '2.0', id: 16, method: 'tools/call', params: { name: 'list_chats', arguments: { unreadOnly: true } } },
   { jsonrpc: '2.0', id: 17, method: 'tools/call', params: { name: 'list_accounts', arguments: {} } },
+  { jsonrpc: '2.0', id: 18, method: 'tools/call', params: { name: 'list_topics', arguments: { account: 'e', chat: '-100' } } },
+  { jsonrpc: '2.0', id: 19, method: 'tools/call', params: { name: 'get_chat_messages', arguments: { account: 'e', chat: '-100', limit: 10 } } },
+  { jsonrpc: '2.0', id: 20, method: 'tools/call', params: { name: 'get_chat_messages', arguments: { account: 'e', chat: '-100', limit: 10, topic: 10 } } },
+  { jsonrpc: '2.0', id: 21, method: 'tools/call', params: { name: 'get_chat_messages', arguments: { account: 'e', chat: '-100', limit: 10, topic: 0 } } },
+  { jsonrpc: '2.0', id: 22, method: 'tools/call', params: { name: 'list_topics', arguments: { account: 'e', chat: '42' } } },
+  { jsonrpc: '2.0', id: 23, method: 'tools/call', params: { name: 'search_messages', arguments: { query: 'note', topic: 10 } } },
+  { jsonrpc: '2.0', id: 24, method: 'tools/call', params: { name: 'search_messages', arguments: { query: 'note', chat: '-100', topic: 10 } } },
+  { jsonrpc: '2.0', id: 25, method: 'tools/call', params: { name: 'get_chat_messages', arguments: { account: 'e', chat: 'david', limit: 1 } } },
 ]);
 const replies = Object.fromEntries(
   session.out
@@ -224,12 +238,12 @@ const replies = Object.fromEntries(
 const payload = id => JSON.parse(replies[id]?.result?.content?.[0]?.text ?? 'null');
 
 check('initialize is answered', Boolean(replies[1]?.result?.serverInfo), JSON.stringify(replies[1]));
-check('eight tools are listed', replies[2]?.result?.tools?.length === 8 && replies[2].result.tools.some(t => t.name === 'list_chat_members'), JSON.stringify(replies[2]?.result?.tools?.map(t => t.name)));
+check('nine tools are listed', replies[2]?.result?.tools?.length === 9 && replies[2].result.tools.some(t => t.name === 'list_topics'), JSON.stringify(replies[2]?.result?.tools?.map(t => t.name)));
 const search = payload(3);
-check('search finds the contract message and says what it scanned', search?.hits?.length === 1 && /contract/.test(search.hits[0].text) && search.hits[0].matchedIn === 'text' && search.scanned === 5 && search.partial === false, JSON.stringify(search));
+check('search finds the contract message and says what it scanned', search?.hits?.length === 1 && /contract/.test(search.hits[0].text) && search.hits[0].matchedIn === 'text' && search.scanned === 8 && search.partial === false, JSON.stringify(search));
 const chats = payload(4);
-check('chats are listed newest first, with folders, completeness and member counts', Array.isArray(chats) && chats.length === 2 && chats[0].title === 'Partners chat' && chats[0].folders[0] === 'Partners' && chats[0].historyComplete === false && chats[1].historyComplete === true && chats[0].members === 3 && chats[0].messages === 3 && chats[1].members === null, JSON.stringify(chats));
-const thread = payload(5);
+check('chats are listed newest first, with folders, completeness and member counts', Array.isArray(chats) && chats.length === 3 && chats[0].title === 'Partners chat' && chats[0].folders[0] === 'Partners' && chats[0].historyComplete === false && chats[1].historyComplete === true && chats[0].members === 3 && chats[0].messages === 3 && chats[1].members === null, JSON.stringify(chats));
+const thread = payload(5)?.messages;
 check('a chat is read in order, with edits folded', Array.isArray(thread) && thread.length === 2 && thread[0].msgId === 1 && thread[1].msgId === 2 && thread[1].edits === 1 && /tomorrow/.test(thread[1].text), JSON.stringify(thread));
 check('an account fragment is refused', replies[6]?.result?.isError === true && /No account matching "alex"/.test(replies[6]?.result?.content?.[0]?.text ?? ''), JSON.stringify(replies[6]?.result));
 const history = payload(7);
@@ -242,7 +256,7 @@ const folders = payload(10);
 check('folders are listed', Array.isArray(folders) && folders.length === 1 && folders[0].folder === 'Partners' && folders[0].chats === 1, JSON.stringify(folders));
 check('limit 0 is refused by the schema', replies[11]?.error?.code === -32602 || replies[11]?.result?.isError === true, JSON.stringify(replies[11]));
 const accounts = payload(12);
-check('accounts carry the archive state', accounts?.[0]?.archive?.messages === 5 && accounts[0].archive.liveArchive === true, JSON.stringify(accounts));
+check('accounts carry the archive state', accounts?.[0]?.archive?.messages === 8 && accounts[0].archive.liveArchive === true, JSON.stringify(accounts));
 const members = payload(13);
 check(
   'a group lists its members, the silent one included, and applies the leave seen after the snapshot',
@@ -257,7 +271,7 @@ check(
     members.note === undefined,
   JSON.stringify(members),
 );
-const withService = payload(14);
+const withService = payload(14)?.messages;
 check(
   'service rows carry the sentence and the event, and the snapshot is not a message',
   Array.isArray(withService) && withService.length === 4 && withService[3].type === 'service' && withService[3].text === 'Quiet Quentin left the group' && withService[3].event?.kind === 'member_left',
@@ -284,5 +298,32 @@ check(
   listed?.[0]?.archive?.messages === chats.reduce((sum, c) => sum + c.messages, 0) && listed[0].archive.sealedObjects === 7 && listed[0].chats === chats.length,
   JSON.stringify(listed?.[0]?.archive),
 );
+
+const forumChat = chats.find(c => c.chat === '-100');
+check('list_chats marks the forum and only the forum', forumChat?.forum === true && chats.filter(c => c.forum).length === 1, JSON.stringify(chats.map(c => [c.chat, c.forum])));
+const topics = payload(18);
+check(
+  'list_topics names topics from the archive, counts them and reports the undetermined rest',
+  topics?.namesFrom === 'archive' &&
+    JSON.stringify(topics.topics) === JSON.stringify([{ topicId: 10, title: 'Design', messages: 2, lastAt: '2026-08-02T09:00:00.000Z' }, { topicId: 1, title: 'General', messages: 0, lastAt: null }]) &&
+    topics.unsorted.messages === 1 &&
+    /topicId null/.test(topics.note ?? ''),
+  JSON.stringify(topics),
+);
+const forumPage = payload(19)?.messages ?? [];
+const topicOf = Object.fromEntries(forumPage.map(m => [m.msgId, [m.topicId, m.topicTitle]]));
+check(
+  'forum messages carry topicId and topicTitle from the record or the bundle, null when unknown',
+  JSON.stringify(topicOf) === JSON.stringify({ 11: [10, 'Design'], 12: [null, null], 20: [10, 'Design'] }),
+  JSON.stringify(topicOf),
+);
+check('a page of a private chat carries no topic fields', thread?.every(m => !('topicId' in m) && !('topicTitle' in m)), JSON.stringify(thread));
+check('topic filters a page', JSON.stringify(payload(20)?.messages?.map(m => m.msgId)) === '[11,20]', JSON.stringify(payload(20)));
+check('topic 0 reads the undetermined messages', JSON.stringify(payload(21)?.messages?.map(m => m.msgId)) === '[12]', JSON.stringify(payload(21)));
+check('list_topics refuses a chat that is not a forum', replies[22]?.result?.isError === true && /not a forum/.test(replies[22]?.result?.content?.[0]?.text ?? ''), JSON.stringify(replies[22]?.result));
+check('search refuses topic without chat', replies[23]?.result?.isError === true && /needs "chat"/.test(replies[23]?.result?.content?.[0]?.text ?? ''), JSON.stringify(replies[23]?.result));
+check('search inside one topic', JSON.stringify(payload(24)?.hits?.map(h => [h.msgId, h.topicTitle]).sort()) === '[[11,"Design"],[20,"Design"]]', JSON.stringify(payload(24)));
+const paged = payload(25);
+check('a page says whether there is more and where to continue', paged?.count === 1 && paged.more === true && paged.nextBefore === '2026-09-01T14:07:00Z' && paged.nextAfter === null, JSON.stringify(paged));
 
 process.exit(failures ? 1 : 0);

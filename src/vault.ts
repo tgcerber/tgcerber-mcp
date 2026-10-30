@@ -27,6 +27,21 @@ import {
   type UnreadView,
   unreadView,
 } from './chat-state.js';
+import {
+  decodeTopicIds,
+  type ForumPointer,
+  GENERAL_TOPIC,
+  knownTopic,
+  lookupTopic,
+  summarizeTopics,
+  type TopicIdTable,
+  type TopicListing,
+  topicMatches,
+  type TopicNames,
+  topicNames,
+  type TopicServiceRecord,
+  topicTitle,
+} from './forum.js';
 
 // The package's ESM entry references a file it does not ship; its CommonJS build is complete.
 const require = createRequire(import.meta.url);
@@ -70,6 +85,7 @@ export interface Account {
   chatState?: ChatStates;
   /** The account's own Telegram user id, so a message can be told outgoing on older records. */
   telegramUserId?: string | null;
+  forums?: Record<string, ForumPointer>;
   archive?: ArchiveStatus;
 }
 
@@ -102,6 +118,7 @@ export interface ManifestEntry {
   editDate?: string | null;
   /** The record holds more searchable text: a transcript or a document's contents. */
   more?: boolean;
+  topicId?: number | null;
   /** On a `type: 'members'` entry: how many members the snapshot holds. The object is a `MembersSnapshot`. */
   members?: number;
   deletedAt?: string | null;
@@ -245,6 +262,9 @@ export interface MessageRecord {
   transcript?: string;
   transcriptPartial?: boolean;
   transcriptUnavailable?: string;
+  action?: string;
+  actionTitle?: string | null;
+  topicId?: number | null;
   event?: ServiceEvent;
 }
 
@@ -256,6 +276,7 @@ export interface ChatSummary {
   type: string | null;
   folders: string[];
   archived: boolean;
+  forum: boolean;
   messages: number;
   media: number;
   deleted: number;
@@ -337,6 +358,8 @@ export interface Message extends Partial<LastKnownIdentity> {
   type: string;
   text: string;
   replyToId?: number | null;
+  topicId?: number | null;
+  topicTitle?: string | null;
   media?: MediaInfo;
   mediaType?: string;
   /** On a service row: what happened, structured; `text` is the sentence. */
@@ -351,6 +374,14 @@ export interface Message extends Partial<LastKnownIdentity> {
   deletedReason?: 'ttl' | 'manual' | 'unknown';
   edits?: number;
   editedAt?: string;
+}
+
+export interface MessagePage {
+  messages: Message[];
+  count: number;
+  more: boolean;
+  nextBefore: string | null;
+  nextAfter: string | null;
 }
 
 export interface SearchHit extends Message {
@@ -445,6 +476,21 @@ interface AccountState {
   stale: boolean;
   chats: Record<string, ChatMeta>;
   building: Promise<ManifestEntry[]> | null;
+  forums: Map<string, ForumData>;
+  forumKeys: { entries: ManifestEntry[] | null; pointers: unknown; keys: Set<string> };
+}
+
+interface ForumData {
+  entries: ManifestEntry[];
+  pointer: ForumPointer | undefined;
+  table: TopicIdTable;
+  names: TopicNames;
+}
+
+const TOPIC_SERVICE_MAX = 1000;
+
+function freshState(account: Account): AccountState {
+  return { account, shards: new Map(), entries: null, stale: false, chats: {}, building: null, forums: new Map(), forumKeys: { entries: null, pointers: null, keys: new Set() } };
 }
 
 export class Vault {
@@ -468,7 +514,7 @@ export class Vault {
     private readonly refetch: (() => Promise<Bundle>) | null,
     private readonly refreshMs: number,
   ) {
-    for (const account of accounts) this.states.set(account.employeeId, { account, shards: new Map(), entries: null, stale: false, chats: {}, building: null });
+    for (const account of accounts) this.states.set(account.employeeId, freshState(account));
   }
 
   /**
@@ -560,6 +606,7 @@ export class Vault {
    */
   private async chatSummaries(acc: Account): Promise<ChatSummary[]> {
     const entries = await this.entriesFor(acc);
+    const forums = this.forumKeys(acc, entries);
     const chatState = acc.chatState ?? {};
     const chats = new Map<
       string,
@@ -579,6 +626,7 @@ export class Vault {
           type: meta?.type ?? e.chatType ?? null,
           folders: meta?.folders ?? [],
           archived: meta?.archived ?? false,
+          forum: forums.has(key),
           messages: 0,
           media: 0,
           deleted: 0,
@@ -634,6 +682,7 @@ export class Vault {
         type: meta.type ?? null,
         folders: meta.folders ?? [],
         archived: meta.archived ?? false,
+        forum: forums.has(key),
         messages: 0,
         media: 0,
         deleted: 0,
@@ -671,28 +720,90 @@ export class Vault {
   async getMessages(
     account: string,
     chat: string,
-    opts: { limit: number; before?: string; after?: string; includeService?: boolean; includeDocumentText?: boolean },
-  ): Promise<Message[]> {
+    opts: { limit: number; before?: string; after?: string; includeService?: boolean; includeDocumentText?: boolean; topic?: number },
+  ): Promise<MessagePage> {
     await this.maybeRefresh();
     const acc = this.resolveAccount(account);
-    const { entries } = await this.resolveChat(acc, chat);
+    const resolved = await this.resolveChat(acc, chat);
+    const entries = await this.inTopic(acc, resolved, opts.topic);
     const beforeMs = opts.before ? Date.parse(opts.before) : Number.NaN;
     const afterMs = opts.after ? Date.parse(opts.after) : Number.NaN;
-    let scoped = entries.filter(e => isMessage(e) || (opts.includeService && e.type === 'service'));
-    if (!Number.isNaN(beforeMs)) scoped = scoped.filter(e => (e.date ? Date.parse(e.date) : 0) < beforeMs);
-    if (!Number.isNaN(afterMs)) scoped = scoped.filter(e => (e.date ? Date.parse(e.date) : 0) > afterMs);
-    const tail = scoped.sort(byTime).slice(-clamp(opts.limit, 1, 500));
-    const records = await mapLimit(tail, e => this.recordFor(acc, e.msgKey));
-    return records.flatMap((r, i) => (r ? [this.toMessage(acc, tail[i]!, r, opts.includeDocumentText)] : []));
+    const time = (e: ManifestEntry): number => (e.date ? Date.parse(e.date) || 0 : 0);
+    const second = (e: ManifestEntry): number => Math.floor(time(e) / 1000);
+    const limit = clamp(opts.limit, 1, 500);
+    const all = entries.filter(e => isMessage(e) || (opts.includeService && e.type === 'service')).sort(byTime);
+    let scoped = all;
+    if (!Number.isNaN(beforeMs)) scoped = scoped.filter(e => time(e) < beforeMs);
+    if (!Number.isNaN(afterMs)) scoped = scoped.filter(e => time(e) > afterMs);
+    const forward = !Number.isNaN(afterMs) && Number.isNaN(beforeMs);
+    let picked = forward ? scoped.slice(0, limit) : scoped.slice(-limit);
+    if (picked.length) {
+      const edge = second(forward ? picked[picked.length - 1]! : picked[0]!);
+      if (forward) {
+        let end = picked.length;
+        while (end < scoped.length && second(scoped[end]!) === edge) end += 1;
+        picked = scoped.slice(0, end);
+      } else {
+        let start = scoped.length - picked.length;
+        while (start > 0 && second(scoped[start - 1]!) === edge) start -= 1;
+        picked = scoped.slice(start);
+      }
+    }
+    const oldestAt = picked.length ? time(picked[0]!) : 0;
+    const newestAt = picked.length ? time(picked[picked.length - 1]!) : 0;
+    const records = await mapLimit(picked, e => this.recordFor(acc, e.msgKey));
+    const messages = await this.withTopics(acc, records.flatMap((r, i) => (r ? [this.toMessage(acc, picked[i]!, r, opts.includeDocumentText)] : [])));
+    const oldest = picked[0];
+    const newest = picked[picked.length - 1];
+    const nextBefore = oldest && all.some(e => time(e) < oldestAt) ? (oldest.date ?? null) : null;
+    const nextAfter = newest && all.some(e => time(e) > newestAt) ? (newest.date ?? null) : null;
+    return { messages, count: messages.length, more: forward ? nextAfter !== null : nextBefore !== null, nextBefore, nextAfter };
+  }
+
+  async listTopics(account: string, chat: string): Promise<TopicListing> {
+    await this.maybeRefresh();
+    const acc = this.resolveAccount(account);
+    const { key, entries } = await this.resolveChat(acc, chat);
+    const all = await this.entriesFor(acc);
+    const title = this.state(acc).chats[key]?.title || entries[entries.length - 1]?.chatTitle || 'Chat';
+    if (!this.forumKeys(acc, all).has(key)) {
+      throw new NotFoundError(`"${title}" (${key}) is not a forum: Telegram shows it as one conversation without topics.`);
+    }
+    const data = await this.forumData(acc, key);
+    const rows = entries
+      .filter(e => isMessage(e) || e.type === 'service')
+      .map(e => ({ topic: this.topicAt(e, data.table), ms: e.date ? Date.parse(e.date) || 0 : 0, service: e.type === 'service' }));
+    const { topics, unsorted } = summarizeTopics(rows, data.names);
+    const untitled = topics.filter(t => t.title === null).length;
+    const notes = [
+      ...(unsorted.messages
+        ? [
+            `${unsorted.messages} message(s) answer topicId null: they were archived before the archive recorded topics for this chat, and Telegram has not been asked where they belong yet. Pass topic: 0 to read them.`,
+          ]
+        : []),
+      ...(untitled ? [`${untitled} topic(s) have no title in the archive: the topic list has not been read from Telegram for this chat, and the archive holds no message that created or renamed them.`] : []),
+    ];
+    return {
+      account: acc.employeeId,
+      accountName: acc.name,
+      chat: key,
+      title,
+      topics,
+      unsorted,
+      namesFrom: data.names.from,
+      namesSeenAt: data.names.telegramAt,
+      ...(notes.length ? { note: notes.join(' ') } : {}),
+    };
   }
 
   async search(
     query: string,
-    opts: { account?: string; chat?: string; folder?: string; sender?: string; before?: string; after?: string; includeService?: boolean; includeDocumentText?: boolean; limit: number },
+    opts: { account?: string; chat?: string; folder?: string; sender?: string; before?: string; after?: string; includeService?: boolean; includeDocumentText?: boolean; topic?: number; limit: number },
   ): Promise<SearchResult> {
     await this.maybeRefresh();
     const needle = query.trim().toLowerCase();
     if (!needle) throw new NotFoundError('search_messages: "query" must not be empty');
+    if (opts.topic !== undefined && !opts.chat) throw new NotFoundError('search_messages: "topic" needs "chat" — a topic id means something only inside one forum chat.');
     const selected = opts.account ? [this.resolveAccount(opts.account)] : this.accounts;
     const senderNeedle = opts.sender?.trim().toLowerCase();
     const folderNeedle = opts.folder?.trim().toLowerCase();
@@ -705,7 +816,7 @@ export class Vault {
     let partial = false;
 
     for (const acc of selected) {
-      let entries = opts.chat ? (await this.resolveChat(acc, opts.chat)).entries : await this.entriesFor(acc);
+      let entries = opts.chat ? await this.inTopic(acc, await this.resolveChat(acc, opts.chat), opts.topic) : await this.entriesFor(acc);
       entries = entries.filter(e => isMessage(e) || (opts.includeService && e.type === 'service'));
       if (folderNeedle) {
         const chats = this.state(acc).chats;
@@ -753,7 +864,9 @@ export class Vault {
       if (partial) break;
     }
     hits.sort((a, b) => Date.parse(b.date ?? '') - Date.parse(a.date ?? ''));
-    return { query, hits: hits.slice(0, clamp(opts.limit, 1, 200)), scanned, total, partial, accounts: selected.length };
+    const page = hits.slice(0, clamp(opts.limit, 1, 200));
+    for (const acc of selected) await this.withTopics(acc, page.filter(h => h.account === acc.employeeId));
+    return { query, hits: page, scanned, total, partial, accounts: selected.length };
   }
 
   /** Manifests written before 2026-09-10 carry no `msgId`; for those the chat's records are opened and compared. */
@@ -778,7 +891,7 @@ export class Vault {
     const versions = olders.flatMap(r =>
       r ? [{ text: r.text ?? '', capturedAt: r.capturedAt ?? null, editDate: r.editDate ?? null, ...(r.mediaType ? { media: mediaInfo(r) } : {}) }] : [],
     );
-    const message = this.toMessage(acc, entry, current);
+    const message = (await this.withTopics(acc, [this.toMessage(acc, entry, current)]))[0]!;
     return {
       current: message,
       versions,
@@ -899,7 +1012,7 @@ export class Vault {
     const entry = await this.entryByMsgId(acc, entries, msgId);
     const record = await this.recordFor(acc, entry.msgKey);
     if (!record) throw new NotFoundError(`Message ${msgId} could not be opened.`);
-    const message = this.toMessage(acc, entry, record);
+    const message = (await this.withTopics(acc, [this.toMessage(acc, entry, record)]))[0]!;
     if (!record.mediaType) throw new NotFoundError(`Message ${msgId} carries no file.`);
     const info = mediaInfo(record);
     const mediaKey = record.mediaKey ?? entry.mediaKey;
@@ -921,6 +1034,87 @@ export class Vault {
       if (doc) text = doc;
     }
     return { info, message, data: { base64: Buffer.from(bytes).toString('base64'), mimeType, bytes: bytes.length }, ...(text ? { text } : {}) };
+  }
+
+  // ---- forum topics ----
+
+  private forumKeys(acc: Account, entries: ManifestEntry[]): Set<string> {
+    const state = this.state(acc);
+    const pointers = state.account.forums ?? null;
+    const held = state.forumKeys;
+    if (held.entries === entries && held.pointers === pointers) return held.keys;
+    const keys = new Set<string>(Object.keys(pointers ?? {}));
+    for (const e of entries) if (this.topicAt(e, null) !== null) keys.add(chatKey(e));
+    state.forumKeys = { entries, pointers, keys };
+    return keys;
+  }
+
+  private topicAt(e: ManifestEntry, table: TopicIdTable | null): number | null {
+    return knownTopic(e.topicId, ...(e.versions ?? []).map(v => v.topicId)) ?? lookupTopic(table, e.msgId);
+  }
+
+  private async inTopic(acc: Account, chat: { key: string; entries: ManifestEntry[] }, topic: number | undefined): Promise<ManifestEntry[]> {
+    if (topic === undefined) return chat.entries;
+    if (!this.forumKeys(acc, await this.entriesFor(acc)).has(chat.key)) {
+      throw new NotFoundError(`Chat ${chat.key} is not a forum, so it has no topics; leave out "topic".`);
+    }
+    const { table } = await this.forumData(acc, chat.key);
+    return chat.entries.filter(e => topicMatches(topic, this.topicAt(e, table)));
+  }
+
+  private async forumData(acc: Account, key: string): Promise<ForumData> {
+    const state = this.state(acc);
+    const entries = await this.entriesFor(acc);
+    const pointer = state.account.forums?.[key];
+    const held = state.forums.get(key);
+    if (held && held.entries === entries && held.pointer === pointer) return held;
+    const table = decodeTopicIds(pointer?.topicIds);
+    const list = entries.filter(e => chatKey(e) === key);
+    const known = new Set<number>(table.topics);
+    for (const e of list) {
+      const t = knownTopic(e.topicId);
+      if (t !== null) known.add(t);
+    }
+    const service = list
+      .filter(e => {
+        if (e.type !== 'service') return false;
+        const topic = this.topicAt(e, table);
+        return (e.msgId != null && known.has(e.msgId)) || (topic !== null && topic > GENERAL_TOPIC);
+      })
+      .sort((a, b) => (b.date ? Date.parse(b.date) || 0 : 0) - (a.date ? Date.parse(a.date) || 0 : 0))
+      .slice(0, TOPIC_SERVICE_MAX);
+    const records = await mapLimit(service, async (e): Promise<TopicServiceRecord | null> => {
+      const r = await this.recordFor(acc, e.msgKey);
+      if (!r) return null;
+      const event = r.event as { kind?: string; title?: string } | undefined;
+      return { msgId: r.msgId ?? e.msgId ?? null, date: r.date ?? null, action: r.action, actionTitle: r.actionTitle ?? null, event, topicId: knownTopic(this.topicAt(e, table), r.topicId) };
+    });
+    const url = pointer?.topicsKey ? state.account.objects[pointer.topicsKey] : undefined;
+    const sealed = url ? await this.openJson<unknown>(url).catch(() => null) : null;
+    const data: ForumData = { entries, pointer, table, names: topicNames(sealed, records.filter((r): r is TopicServiceRecord => r !== null)) };
+    state.forums.set(key, data);
+    return data;
+  }
+
+  private async withTopics<T extends Message>(acc: Account, messages: T[]): Promise<T[]> {
+    if (!messages.length) return messages;
+    const forums = this.forumKeys(acc, await this.entriesFor(acc));
+    const data = new Map<string, ForumData>();
+    for (const key of new Set(messages.map(m => m.chat))) {
+      if (forums.has(key) || messages.some(m => m.chat === key && knownTopic(m.topicId) !== null)) data.set(key, await this.forumData(acc, key));
+    }
+    for (const m of messages) {
+      const forum = data.get(m.chat);
+      if (!forum) {
+        delete m.topicId;
+        delete m.topicTitle;
+        continue;
+      }
+      const topic = knownTopic(m.topicId) ?? lookupTopic(forum.table, m.msgId);
+      m.topicId = topic;
+      m.topicTitle = topicTitle(forum.names, topic);
+    }
+    return messages;
   }
 
   // ---- resolution ----
@@ -989,7 +1183,7 @@ export class Vault {
               state.account = account;
               state.stale = true; // the open shard may have grown; rebuilt from cached shards plus one fetch
             } else {
-              this.states.set(account.employeeId, { account, shards: new Map(), entries: null, stale: false, chats: {}, building: null });
+              this.states.set(account.employeeId, freshState(account));
             }
           }
           for (const id of [...this.states.keys()]) {
@@ -1123,6 +1317,7 @@ export class Vault {
       type: r.type,
       text: r.text ?? '',
       ...(typeof r.replyToId === 'number' ? { replyToId: r.replyToId } : {}),
+      ...(knownTopic(r.topicId, e.topicId) !== null ? { topicId: knownTopic(r.topicId, e.topicId) } : {}),
       ...(r.mediaType ? { mediaType: r.mediaType, media: mediaInfo(r, includeDocumentText) } : {}),
       ...(r.event ? { event: r.event } : {}),
       ...(e.deletedAt

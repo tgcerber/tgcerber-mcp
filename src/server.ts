@@ -22,6 +22,8 @@ export function createServer(vault: Promise<Vault>, version: string): McpServer 
         'Telegram renames a deleted account to "Deleted Account" everywhere and retroactively. Where that has happened the archive answers with lastKnownName, lastKnownUsername and lastKnownAt — the last identity that id was ever seen under in any archive this bridge covers. All three null means the archive never saw one, not that it did not look.',
         'Read state and disappearing-message timers come from the dialog list, re-read every couple of minutes and by every full check; each answer carries the seenAt it was true at. A chat whose state has never been observed answers null rather than zero.',
         'Media retention is a per-chat setting (mediaPolicy on list_chats): all, documentsOnly, textOnly or none. Under anything but all a message still carries its text and the name, type and declared size of the file, and media.saved is false with the policy named — it is not a failed download.',
+        'get_chat_messages answers a page: {messages, count, more, nextBefore, nextAfter}. By default it is the newest `limit` messages of the window; `more` says whether the chat holds messages beyond the returned window in the paging direction, and nextBefore / nextAfter are the timestamps to pass as `before` / `after` to continue (null when the chat holds nothing older / newer). With `after` alone the page is the OLDEST `limit` messages past that point. Messages sent within the same second (an album, for one) are never split across pages.',
+        'Forum groups (Telegram groups with topics): list_chats marks them with forum=true; list_topics lists a forum\'s topics with id, title, message count and last message time; every message of a forum carries topicId and topicTitle (General is topic 1). topicId null means the archive cannot tell which topic the message belongs to — it was archived before topics were recorded and Telegram has not been asked yet; it is never guessed. get_chat_messages and search_messages take `topic` (a topic id, or 0 for those undetermined messages).',
         'Group membership: list_chat_members returns everyone in a group (silent members included) with role, join date and inviter as of the last full check (capturedAt), plus former members and the joins/leaves seen since. Service rows (includeService=true) say what happened in `text` and structured in `event` (kind member_added / member_left / member_removed / chat_renamed / photo_changed / message_pinned / …); rows archived before 2026-09-15 have an empty text.',
       ].join('\n'),
     },
@@ -44,6 +46,11 @@ export function createServer(vault: Promise<Vault>, version: string): McpServer 
       'Include service rows: members added, joined, left or removed, renames, photo changes, pins, calls. Each carries a readable `text` ("Fazil Suleymanov added Fedor Erashev") and a structured `event` {kind, by, byId, members[{id,name,username}], title, pinnedMsgId}. Off by default.',
     );
   const msgId = z.number().int().min(1).describe('The Telegram message id.');
+  const topic = z
+    .number()
+    .int()
+    .min(0)
+    .describe('Only messages of this forum topic (topicId from list_topics; General is 1). 0 means the messages whose topic the archive cannot determine (topicId null). Refused for a chat that is not a forum.');
   const dateTime = z.string().datetime({ offset: true });
 
   const guarded = async (fn: () => Promise<unknown>) => {
@@ -89,8 +96,8 @@ export function createServer(vault: Promise<Vault>, version: string): McpServer 
         '(`members`, null when none is recorded yet). Also per chat: `autoDelete` — Telegram\'s disappearing-message ' +
         'timer ({enabled, seconds, seenAt}; {enabled:false} when off; null when the archive has never looked) — ' +
         '`unread` ({count, mentions, lastReadMsgId, lastReadAt, seenAt}, null when never looked), and `mediaPolicy`, ' +
-        "how much of this chat's media the archive keeps. Optionally limited to one account, one folder, or chats with " +
-        'unread messages.',
+        "how much of this chat's media the archive keeps, and `forum` — true for a Telegram group with topics (see " +
+        'list_topics). Optionally limited to one account, one folder, or chats with unread messages.',
       inputSchema: {
         account: account.optional(),
         folder: folder.optional(),
@@ -121,25 +128,46 @@ export function createServer(vault: Promise<Vault>, version: string): McpServer 
   );
 
   server.registerTool(
+    'list_topics',
+    {
+      description:
+        "The topics of a forum group (a chat list_chats marks forum=true): each topic's id, title, archived message count and " +
+        'last message time, newest first, with closed / pinned / hidden when Telegram said so. General is topic 1. `unsorted` ' +
+        'counts the messages whose topic the archive cannot determine (topicId null on the messages; read them with topic: 0). ' +
+        '`namesFrom` says where titles come from: telegram (the topic list as Telegram gave it, at namesSeenAt), archive (the ' +
+        'archived messages that created or renamed each topic) or null; a topic with no known title has title null. ' +
+        '`note` explains any gap. A chat that is not a forum → tool result with isError.',
+      inputSchema: { account, chat },
+    },
+    async ({ account, chat }) => guarded(async () => (await vault).listTopics(account, chat)),
+  );
+
+  server.registerTool(
     'get_chat_messages',
     {
       description:
-        'Messages of one chat in chronological order, newest `limit` (1–500, default 50) by default; page back with `before`. Each ' +
+        'Messages of one chat in chronological order, newest `limit` (1–500, default 50) by default; page back with `before`. ' +
+        'The answer is {messages, count, more, nextBefore, nextAfter}: `more` says whether the chat holds messages beyond the ' +
+        'returned window in the paging direction, `nextBefore` is the timestamp to pass as `before` for the next older page ' +
+        '(null when nothing older exists), `nextAfter` likewise for `after`. With `after` alone the page is the OLDEST `limit` ' +
+        'messages past that point and `more` looks forward. Each ' +
         'message carries its media facts (file name — never for photos —, MIME type, size, whether the file was saved, a voice ' +
-        'transcript, a document\'s text length), `deletedAt` when Telegram deleted it (the archive keeps it), and `edits` when ' +
-        'earlier versions exist (see get_message_history).',
+        'transcript, a document\'s text length), `deletedAt` when Telegram deleted it (the archive keeps it), `edits` when ' +
+        'earlier versions exist (see get_message_history), and in a forum group `topicId` + `topicTitle` (null when the topic ' +
+        'cannot be determined; `topic` narrows the page to one topic).',
       inputSchema: {
         account,
         chat,
         limit: z.number().int().min(1).max(500).default(50).describe('1–500.'),
         before: dateTime.optional().describe('ISO timestamp; only messages before it.'),
         after: dateTime.optional().describe('ISO timestamp; only messages after it.'),
+        topic: topic.optional(),
         includeService,
         includeDocumentText,
       },
     },
-    async ({ account, chat, limit, before, after, includeService, includeDocumentText }) =>
-      guarded(async () => (await vault).getMessages(account, chat, { limit, before, after, includeService, includeDocumentText })),
+    async ({ account, chat, limit, before, after, topic, includeService, includeDocumentText }) =>
+      guarded(async () => (await vault).getMessages(account, chat, { limit, before, after, topic, includeService, includeDocumentText })),
   );
 
   server.registerTool(
@@ -150,7 +178,7 @@ export function createServer(vault: Promise<Vault>, version: string): McpServer 
         'documents (PDF, Word, Excel, plain text) and voice transcripts; newest first, at most `limit` (1–200, default 30) hits. ' +
         'Each hit says where it matched (matchedIn) and shows a snippet. The result reports how many messages were examined and ' +
         '`partial: true` if the time budget ran out before all of them were — narrow by account, chat, folder, sender or dates, ' +
-        'or repeat the query.',
+        'or repeat the query. Hits in a forum group carry topicId and topicTitle; `topic` (with `chat`) searches one topic.',
       inputSchema: {
         query: z.string().trim().min(1),
         account: account.optional(),
@@ -159,13 +187,14 @@ export function createServer(vault: Promise<Vault>, version: string): McpServer 
         sender: z.string().min(1).optional().describe('Only messages whose sender name contains this.'),
         before: dateTime.optional(),
         after: dateTime.optional(),
+        topic: topic.optional().describe('Only hits in this forum topic (0 = topic undetermined). Needs `chat`.'),
         includeService,
         includeDocumentText,
         limit: z.number().int().min(1).max(200).default(30).describe('1–200.'),
       },
     },
-    async ({ query, account, chat, folder, sender, before, after, includeService, includeDocumentText, limit }) =>
-      guarded(async () => (await vault).search(query, { account, chat, folder, sender, before, after, includeService, includeDocumentText, limit })),
+    async ({ query, account, chat, folder, sender, before, after, topic, includeService, includeDocumentText, limit }) =>
+      guarded(async () => (await vault).search(query, { account, chat, folder, sender, before, after, topic, includeService, includeDocumentText, limit })),
   );
 
   server.registerTool(
