@@ -87,14 +87,21 @@ claude mcp add tgcerber-archive \
 
 Restart the client. Verify: the client lists a server named `tgcerber-archive` with nine tools.
 
-Optional: `TGCERBER_REFRESH_SECONDS` (default 30) is how often the bridge re-fetches the archive list while
-serving, so messages archived after it started are read as they arrive.
+Optional: `TGCERBER_REFRESH_SECONDS` (default 30) is the least time between two re-fetches of the archive list
+while serving, so messages archived after it started are read as they arrive. The re-fetch runs in the background,
+and never more often than every five times the last fetch took, so a large organization's list is not downloaded
+back to back.
+
+Large archives: the bridge loads each account's archive index in the background as soon as it starts, smallest
+account first, and holds message text outside the JavaScript heap; an account with 2.2 million messages takes about
+a minute and a quarter to load and about 250 MB of heap. Until an account has loaded, `list_accounts` reports it with
+`loading: true`.
 
 ### 5. Tools the client will see
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `list_accounts` | — | accounts in scope, each with its archive state: messages, media, size, when it last received a message, and — while a sweep is filling it — chats read of total. `archive.messages` and `archive.media` are the same counts `list_chats` reports; `archive.sealedObjects` is the raw object count in the vault, larger because it counts every version of an edited message, member snapshots and service rows |
+| `list_accounts` | — | accounts in scope, each with its archive state: messages, media, size, when it last received a message, and — while a sweep is filling it — chats read of total. `archive.messages` and `archive.media` are the same counts `list_chats` reports; `archive.sealedObjects` is the raw object count in the vault, larger because it counts every version of an edited message, member snapshots and service rows. `loading: true` (with `chats` and the counts null) while the account is still loading; `notInBundle` counts its messages whose sealed record the server gave no link for — those are read from the archive index and marked `fromIndex: true` |
 | `list_folders` | `account?` | the owner's Telegram folders and how many archived chats each holds |
 | `list_chats` | `account?`, `folder?`, `unreadOnly?` | chats newest first: id, title, type, folders, message / media / deleted / edited counts, oldest archived message, `historyComplete`, for groups `members` (the count in the last recorded member list), `autoDelete` (Telegram's disappearing-message timer: `{enabled, seconds, seenAt}`, `{enabled:false}` when off, `null` when the archive has never looked), `unread` (`{count, mentions, lastReadMsgId, lastReadAt, seenAt}`), `mediaPolicy`, and `forum` (true for a Telegram group with topics) |
 | `list_chat_members` | `account`, `chat` | everyone in a group — silent members included — with name, username, id, role (owner / admin / member / restricted), join date and inviter, as of the last full check (`capturedAt`); `former` lists people who left or were removed (when and how, from earlier lists and service rows); `changesSince` the joins and leaves seen after the snapshot; `note` when the answer is partial |
