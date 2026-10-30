@@ -886,6 +886,7 @@ export class Vault {
     const beforeMs = opts.before ? Date.parse(opts.before) : Number.NaN;
     const afterMs = opts.after ? Date.parse(opts.after) : Number.NaN;
     const deadline = Date.now() + SEARCH_BUDGET_MS;
+    const limit = clamp(opts.limit, 1, 200);
     const hits: SearchHit[] = [];
     let scanned = 0;
     let total = 0;
@@ -904,6 +905,7 @@ export class Vault {
       total += entries.length;
 
       const needRecord: ManifestEntry[] = [];
+      const matched: Array<{ e: ManifestEntry; where: Where }> = [];
       for (const e of entries) {
         if (e.text === undefined) {
           needRecord.push(e);
@@ -912,12 +914,20 @@ export class Vault {
         scanned += 1;
         const where = matchManifest(e, needle);
         if (where) {
-          const record = await this.recordOrIndex(acc, e);
-          if (record) hits.push({ ...this.toMessage(acc, e, record, opts.includeDocumentText), matchedIn: where.in, snippet: where.snippet });
+          matched.push({ e, where });
           continue;
         }
         if (e.more) needRecord.push(e);
       }
+      const newestMatches = matched
+        .map(m => ({ ...m, at: m.e.date ? Date.parse(m.e.date) || 0 : 0 }))
+        .sort((x, y) => y.at - x.at)
+        .slice(0, limit);
+      const opened = await mapLimit(newestMatches, m => this.recordOrIndex(acc, m.e));
+      opened.forEach((record, i) => {
+        const { e, where } = newestMatches[i]!;
+        if (record) hits.push({ ...this.toMessage(acc, e, record, opts.includeDocumentText), matchedIn: where.in, snippet: where.snippet });
+      });
 
       const newestFirst = sortedByTime(needRecord).reverse();
       let index = 0;
@@ -940,7 +950,7 @@ export class Vault {
       if (partial) break;
     }
     hits.sort((a, b) => Date.parse(b.date ?? '') - Date.parse(a.date ?? ''));
-    const page = hits.slice(0, clamp(opts.limit, 1, 200));
+    const page = hits.slice(0, limit);
     for (const acc of selected) await this.withTopics(acc, page.filter(h => h.account === acc.employeeId));
     return { query, hits: page, scanned, total, partial, accounts: selected.length };
   }
