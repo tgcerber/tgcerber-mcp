@@ -207,6 +207,28 @@ const idle = await run([], {}, [
 ]);
 check('a bridge that is only listed never downloads the archive', bundleFetches === fetchesBeforeIdle && /tools/.test(idle.out), `${bundleFetches - fetchesBeforeIdle} fetches`);
 
+// A bridge that was used and then left alone gives the archive back, and the next call opens it again.
+const fetchesBeforeIdleRelease = bundleFetches;
+const released = await new Promise(resolve => {
+  const child = spawn(process.execPath, [ENTRY], { env: { ...process.env, ...env, TGCERBER_IDLE_SECONDS: '1' } });
+  let out = '';
+  let err = '';
+  const send = message => child.stdin.write(`${JSON.stringify(message)}\n`);
+  child.stdout.on('data', chunk => (out += chunk));
+  child.stderr.on('data', chunk => (err += chunk));
+  child.on('close', () => resolve({ out, err }));
+  send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'selftest', version: '0' } } });
+  send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'list_accounts', arguments: {} } });
+  setTimeout(() => send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_accounts', arguments: {} } }), 4000);
+  setTimeout(() => child.kill(), 7000);
+});
+check(
+  'an idle bridge releases the archive and opens it again on the next call',
+  /archive released from memory/.test(released.err) && bundleFetches - fetchesBeforeIdleRelease === 2 && (released.out.match(/"id":3/g) ?? []).length === 1,
+  `${bundleFetches - fetchesBeforeIdleRelease} fetches; ${released.err.trim()}`,
+);
+
 const session = await run([], {}, [
   { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'selftest', version: '0' } } },
   { jsonrpc: '2.0', method: 'notifications/initialized' },

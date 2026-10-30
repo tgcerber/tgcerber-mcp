@@ -97,6 +97,11 @@ account first, and holds message text outside the JavaScript heap; an account wi
 a minute and a quarter to load and about 250 MB of heap. Until an account has loaded, `list_accounts` reports it with
 `loading: true`.
 
+Memory: every MCP client session starts its own bridge. A bridge downloads the archive only when a tool is first
+called, into a child process of its own, and ends that process after `TGCERBER_IDLE_SECONDS` (default 900, 0 = never)
+without a tool call, which hands all of its memory back; the next call starts it again. An idle bridge is a single
+Node process of about 70 MB.
+
 ### 5. Tools the client will see
 
 | Tool | Arguments | Returns |
