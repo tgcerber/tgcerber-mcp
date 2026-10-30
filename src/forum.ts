@@ -45,6 +45,7 @@ export interface TopicListing {
   title: string;
   topics: TopicSummary[];
   unsorted: { messages: number; lastAt: string | null };
+  countsComplete: boolean;
   namesFrom: 'telegram' | 'archive' | null;
   namesSeenAt: string | null;
   note?: string;
@@ -92,6 +93,19 @@ export function lookupTopic(table: TopicIdTable | null | undefined, msgId: numbe
     else hi = mid - 1;
   }
   return null;
+}
+
+export function withTopicRoots(table: TopicIdTable, roots: Iterable<number>): TopicIdTable {
+  const extra = [...new Set(roots)].filter(id => id > 0 && lookupTopic(table, id) === null);
+  if (!extra.length) return table;
+  const pairs: Array<[number, number]> = extra.map(id => [id, id]);
+  table.ids.forEach((id, i) => pairs.push([id, table.topics[i] as number]));
+  pairs.sort((a, b) => a[0] - b[0]);
+  return { ids: Uint32Array.from(pairs, p => p[0]), topics: Uint32Array.from(pairs, p => p[1]) };
+}
+
+export function topicRoots(service: TopicServiceRecord[]): number[] {
+  return service.filter(r => (r.event?.kind ?? r.action) === 'topic_created' && typeof r.msgId === 'number').map(r => r.msgId as number);
 }
 
 export function knownTopic(...candidates: Array<number | null | undefined>): number | null {

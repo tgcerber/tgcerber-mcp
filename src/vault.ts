@@ -40,7 +40,9 @@ import {
   type TopicNames,
   topicNames,
   type TopicServiceRecord,
+  topicRoots,
   topicTitle,
+  withTopicRoots,
 } from './forum.js';
 
 // The package's ESM entry references a file it does not ship; its CommonJS build is complete.
@@ -781,6 +783,7 @@ export class Vault {
             `${unsorted.messages} message(s) answer topicId null: they were archived before the archive recorded topics for this chat, and Telegram has not been asked where they belong yet. Pass topic: 0 to read them.`,
           ]
         : []),
+      ...(unsorted.messages ? ['Message counts cover only the messages whose topic is known (countsComplete: false).'] : []),
       ...(untitled ? [`${untitled} topic(s) have no title in the archive: the topic list has not been read from Telegram for this chat, and the archive holds no message that created or renamed them.`] : []),
     ];
     return {
@@ -790,6 +793,7 @@ export class Vault {
       title,
       topics,
       unsorted,
+      countsComplete: unsorted.messages === 0,
       namesFrom: data.names.from,
       namesSeenAt: data.names.telegramAt,
       ...(notes.length ? { note: notes.join(' ') } : {}),
@@ -1075,13 +1079,14 @@ export class Vault {
       const t = knownTopic(e.topicId);
       if (t !== null) known.add(t);
     }
+    const named = (e: ManifestEntry): boolean => {
+      const topic = this.topicAt(e, table);
+      return (e.msgId != null && known.has(e.msgId)) || (topic !== null && topic > GENERAL_TOPIC);
+    };
+    const time = (e: ManifestEntry): number => (e.date ? Date.parse(e.date) || 0 : 0);
     const service = list
-      .filter(e => {
-        if (e.type !== 'service') return false;
-        const topic = this.topicAt(e, table);
-        return (e.msgId != null && known.has(e.msgId)) || (topic !== null && topic > GENERAL_TOPIC);
-      })
-      .sort((a, b) => (b.date ? Date.parse(b.date) || 0 : 0) - (a.date ? Date.parse(a.date) || 0 : 0))
+      .filter(e => e.type === 'service')
+      .sort((a, b) => Number(named(b)) - Number(named(a)) || time(b) - time(a))
       .slice(0, TOPIC_SERVICE_MAX);
     const records = await mapLimit(service, async (e): Promise<TopicServiceRecord | null> => {
       const r = await this.recordFor(acc, e.msgKey);
@@ -1091,7 +1096,8 @@ export class Vault {
     });
     const url = pointer?.topicsKey ? state.account.objects[pointer.topicsKey] : undefined;
     const sealed = url ? await this.openJson<unknown>(url).catch(() => null) : null;
-    const data: ForumData = { entries, pointer, table, names: topicNames(sealed, records.filter((r): r is TopicServiceRecord => r !== null)) };
+    const opened = records.filter((r): r is TopicServiceRecord => r !== null);
+    const data: ForumData = { entries, pointer, table: withTopicRoots(table, topicRoots(opened)), names: topicNames(sealed, opened) };
     state.forums.set(key, data);
     return data;
   }

@@ -307,6 +307,7 @@ check(
   topics?.namesFrom === 'archive' &&
     JSON.stringify(topics.topics) === JSON.stringify([{ topicId: 10, title: 'Design', messages: 2, lastAt: '2026-08-02T09:00:00.000Z' }, { topicId: 1, title: 'General', messages: 0, lastAt: null }]) &&
     topics.unsorted.messages === 1 &&
+    topics.countsComplete === false &&
     /topicId null/.test(topics.note ?? ''),
   JSON.stringify(topics),
 );

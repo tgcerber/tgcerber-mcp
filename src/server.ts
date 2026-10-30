@@ -133,7 +133,8 @@ export function createServer(vault: Promise<Vault>, version: string): McpServer 
       description:
         "The topics of a forum group (a chat list_chats marks forum=true): each topic's id, title, archived message count and " +
         'last message time, newest first, with closed / pinned / hidden when Telegram said so. General is topic 1. `unsorted` ' +
-        'counts the messages whose topic the archive cannot determine (topicId null on the messages; read them with topic: 0). ' +
+        'counts the messages whose topic the archive cannot determine (topicId null on the messages; read them with topic: 0), ' +
+        'and while there are any, `countsComplete` is false: per-topic counts cover only the messages whose topic is known. ' +
         '`namesFrom` says where titles come from: telegram (the topic list as Telegram gave it, at namesSeenAt), archive (the ' +
         'archived messages that created or renamed each topic) or null; a topic with no known title has title null. ' +
         '`note` explains any gap. A chat that is not a forum → tool result with isError.',
