@@ -85,7 +85,7 @@ claude mcp add tgcerber-archive \
 }
 ```
 
-Restart the client. Verify: the client lists a server named `tgcerber-archive` with eight tools.
+Restart the client. Verify: the client lists a server named `tgcerber-archive` with nine tools.
 
 Optional: `TGCERBER_REFRESH_SECONDS` (default 30) is how often the bridge re-fetches the archive list while
 serving, so messages archived after it started are read as they arrive.
