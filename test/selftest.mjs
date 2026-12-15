@@ -1,17 +1,22 @@
 // End-to-end self-test against a throwaway archive: real libsodium sealing in the server's wire
 // format, served from a local HTTP server, read back through the built bridge — once via --check
 // and once as an MCP client over stdio. No network, no credentials, no TG Cerber account needed.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const sodium = createRequire(import.meta.url)('libsodium-wrappers-sumo');
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ENTRY = path.join(ROOT, 'dist', 'index.js');
 const PASSWORD = 'selftest-password-123456';
 const TOKEN = 'selftest-token';
+// The suite runs twice. The first run serves every link inside the bundle, as a server older than the
+// links endpoint does. It then starts itself again with --ondemand, where the bundle carries no object
+// links and the bridge has to ask for them.
+const ONDEMAND = process.argv.includes('--ondemand');
+console.log(ONDEMAND ? '--- server that hands out links on demand ---' : '--- server that puts every link in the bundle ---');
 
 await sodium.ready;
 const B64 = sodium.base64_variants.ORIGINAL;
@@ -112,32 +117,94 @@ function sealMedia(plaintext, objectId) {
   return { v: 1, sealedFileKey: b64(sodium.crypto_box_seal(fileKey, keypair.publicKey)), header: b64(header), chunks: [b64(chunk)] };
 }
 
+// A second archive for the on-demand run, large enough that one link request per record would show:
+// 1200 messages the index carries no text for, so a search has to open each record, and 700 tombstones,
+// which are opened while the account loads. A short second chat is left untouched for the failure test.
+const big = {};
+const bigEntries = [];
+const bigManifestKey = 'org/o/emp/big/manifests/0.json';
+if (ONDEMAND) {
+  for (let i = 1; i <= 1200; i++) {
+    const msgKey = `org/o/emp/big/msg/${i}.json`;
+    const date = new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString();
+    big[msgKey] = seal({ chatId: 7, chatTitle: 'Long thread', chatType: 'user', msgId: i, date, type: 'text', text: i % 100 === 0 ? `needle ${i}` : `hay ${i}`, sender: 'Nina', senderId: 9 });
+    bigEntries.push({ msgKey, mediaKey: null, type: 'text', chatTitle: 'Long thread', chatId: 7, chatType: 'user', date, msgId: i });
+  }
+  for (let i = 1; i <= 700; i++) {
+    const msgKey = `org/o/emp/big/del/${i}.json`;
+    big[msgKey] = seal({ type: 'deletion', chatId: 7, msgIds: [i], deletedAt: '2026-02-01T00:00:00Z' });
+    bigEntries.push({ msgKey, mediaKey: null, type: 'deletion', chatTitle: 'Long thread', chatId: 7, chatType: 'user', date: '2026-02-01T00:00:00Z', msgId: null });
+  }
+  for (let i = 1; i <= 3; i++) {
+    const msgKey = `org/o/emp/big/short/${i}.json`;
+    const date = `2026-03-01T00:00:0${i}Z`;
+    big[msgKey] = seal({ chatId: 8, chatTitle: 'Short thread', chatType: 'user', msgId: i, date, type: 'text', text: `short ${i}`, sender: 'Nina', senderId: 9 });
+    bigEntries.push({ msgKey, mediaKey: null, type: 'text', chatTitle: 'Short thread', chatId: 8, chatType: 'user', date, msgId: i, text: `short ${i}`, sender: 'Nina', mediaType: null, fileName: null, editDate: null, more: false });
+  }
+  big[bigManifestKey] = seal({ v: 1, seq: 0, objects: bigEntries, counts: { messages: 1203, media: 0 }, chats: {} });
+}
+
 let bundleFetches = 0;
+let bundleFetchesOnDemand = 0;
+let failLinks = 0;
+let refusedLinks = 0;
+const linkRequests = [];
 const server = createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const json = value => {
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify(value));
   };
-  if (url.pathname === '/archive') {
-    bundleFetches += 1;
-    if (req.headers.authorization !== `Bearer ${TOKEN}`) {
-      res.writeHead(401, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ message: 'bad token' }));
-    }
-    const base = `http://127.0.0.1:${server.address().port}/obj/`;
-    const urlFor = key => base + encodeURIComponent(key);
+  const urlFor = key => `http://127.0.0.1:${server.address().port}/obj/${encodeURIComponent(key)}`;
+  if (url.pathname === '/links' || url.pathname === '/big/links') {
+    let body = '';
+    req.on('data', chunk => (body += chunk));
+    req.on('end', () => {
+      const { employeeId, keys } = JSON.parse(body || '{}');
+      if (req.method !== 'POST' || req.headers.authorization !== `Bearer ${TOKEN}` || !Array.isArray(keys) || keys.length < 1 || keys.length > 500) {
+        refusedLinks += 1;
+        res.writeHead(400, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ message: 'a link request carries 1 to 500 keys' }));
+      }
+      if (failLinks > 0) {
+        failLinks -= 1;
+        res.writeHead(403, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ message: 'refused once' }));
+      }
+      linkRequests.push(keys.length);
+      const store = url.pathname === '/links' ? objects : big;
+      json({ links: Object.fromEntries(keys.filter(k => store[k] && k.startsWith(`org/o/emp/${employeeId}/`)).map(k => [k, urlFor(k)])) });
+    });
+    return;
+  }
+  if (ONDEMAND && url.pathname === '/big/archive') {
     return json({
       v: 2,
       organization: { orgId: 'selftest', name: 'Self Test' },
       key: { publicKeyB64: b64(keypair.publicKey), wrappedPrivateKey: wrapped },
+      accounts: [{ employeeId: 'big', name: 'Big Account', phoneNumber: '+10000000001', manifests: [urlFor(bigManifestKey)] }],
+      links: 'ondemand',
+    });
+  }
+  if (url.pathname === '/archive') {
+    bundleFetches += 1;
+    if (url.searchParams.get('objects') === 'ondemand' && url.searchParams.get('probe') === '1') bundleFetchesOnDemand += 1;
+    if (req.headers.authorization !== `Bearer ${TOKEN}`) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ message: 'bad token' }));
+    }
+    return json({
+      v: 2,
+      organization: { orgId: 'selftest', name: 'Self Test' },
+      key: { publicKeyB64: b64(keypair.publicKey), wrappedPrivateKey: wrapped },
+      ...(ONDEMAND ? { links: 'ondemand' } : {}),
       accounts: [
         {
           employeeId: 'e',
           name: 'Alex Kade',
           phoneNumber: '+10000000000',
           manifests: [urlFor(manifestKey)],
-          objects: Object.fromEntries(Object.keys(objects).filter(k => k !== manifestKey).map(k => [k, urlFor(k)])),
+          ...(ONDEMAND ? {} : { objects: Object.fromEntries(Object.keys(objects).filter(k => k !== manifestKey).map(k => [k, urlFor(k)])) }),
           coverage: { '42': { complete: true }, '99': { complete: false } },
           telegramUserId: '7',
           forums: { '-100': { backfilled: false, topicsKey: null, topicIds: { '10': [11, 9] } } },
@@ -151,7 +218,8 @@ const server = createServer((req, res) => {
     });
   }
   if (url.pathname.startsWith('/obj/')) {
-    const sealed = objects[decodeURIComponent(url.pathname.slice(5))];
+    const key = decodeURIComponent(url.pathname.slice(5));
+    const sealed = objects[key] ?? big[key];
     if (!sealed) {
       res.writeHead(404);
       return res.end();
@@ -163,7 +231,7 @@ const server = createServer((req, res) => {
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const env = {
-  TGCERBER_ARCHIVE_URL: `http://127.0.0.1:${server.address().port}/archive`,
+  TGCERBER_ARCHIVE_URL: `http://127.0.0.1:${server.address().port}/archive?probe=1`,
   TGCERBER_TOKEN: TOKEN,
   TGCERBER_VAULT_PASSWORD: PASSWORD,
 };
@@ -191,6 +259,8 @@ const check = (name, ok, detail = '') => {
 
 const good = await run(['--check']);
 check('--check reads the archive', good.code === 0 && /1 readable account/.test(good.err), good.err.trim());
+// The bundle line is written before any account is loaded, so it comes ahead of the account's own line.
+check('--check reports the bundle before the accounts load', /bundle received: Self Test, 1 account\(s\)[^]*Alex Kade: \d+ archive entries ready/.test(good.err), good.err.trim());
 
 const wrongPassword = await run(['--check'], { TGCERBER_VAULT_PASSWORD: 'not-it' });
 check('wrong password is refused', wrongPassword.code === 1 && /wrong archive password/.test(wrongPassword.err), wrongPassword.err.trim());
@@ -295,7 +365,8 @@ const folders = payload(10);
 check('folders are listed', Array.isArray(folders) && folders.length === 1 && folders[0].folder === 'Partners' && folders[0].chats === 1, JSON.stringify(folders));
 check('limit 0 is refused by the schema', replies[11]?.error?.code === -32602 || replies[11]?.result?.isError === true, JSON.stringify(replies[11]));
 const accounts = payload(12);
-check('accounts carry the archive state', accounts?.[0]?.archive?.messages === 9 && accounts[0].notInBundle === 1 && accounts[0].loading === undefined && accounts[0].archive.liveArchive === true, JSON.stringify(accounts));
+// On demand the server signs whatever it holds, so the bridge has nothing to count as left out of the bundle.
+check('accounts carry the archive state', accounts?.[0]?.archive?.messages === 9 && accounts[0].notInBundle === (ONDEMAND ? 0 : 1) && accounts[0].loading === undefined && accounts[0].archive.liveArchive === true, JSON.stringify(accounts));
 const members = payload(13);
 check(
   'a group lists its members, the silent one included, and applies the leave seen after the snapshot',
@@ -317,6 +388,60 @@ check(
   JSON.stringify(withService?.map(m => [m.msgId, m.type, m.text])),
 );
 check('a private chat has no member list', replies[15]?.result?.isError === true && /private chat/.test(replies[15]?.result?.content?.[0]?.text ?? ''), JSON.stringify(replies[15]?.result));
+
+// Every bundle request, the refused ones included, went out with the parameter and with the query the URL was configured with.
+check('the bundle is asked for links on demand and the configured query is kept', bundleFetches > 0 && bundleFetchesOnDemand === bundleFetches, `${bundleFetchesOnDemand} of ${bundleFetches}`);
+if (!ONDEMAND) {
+  // The bundle carried every link, so nothing was left to ask for.
+  check('a server that puts links in the bundle is not asked for more', linkRequests.length === 0 && refusedLinks === 0, JSON.stringify(linkRequests));
+} else {
+  // The bundle carried no object links, so every record read above came through the links endpoint.
+  check('records are read through link requests', linkRequests.length > 0 && refusedLinks === 0, JSON.stringify(linkRequests));
+
+  const { openVault } = await import(pathToFileURL(path.join(ROOT, 'dist', 'open.js')).href);
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const vault = await openVault({ archiveUrl: `${origin}/big/archive`, token: TOKEN, password: PASSWORD, refreshMs: 3_600_000, idleMs: 0 });
+  linkRequests.length = 0;
+  await vault.warmUp();
+  // 700 tombstones are asked for 500 keys at a time.
+  check('loading an account asks for tombstone links in batches', linkRequests.length === 2, JSON.stringify(linkRequests));
+  const page = await vault.getMessages('big', '7', { limit: 500 });
+  // The page is the newest 500 messages, and the tombstones cover only messages 1 to 700.
+  check('a page of 500 opens from sealed records with one link request', page.count === 500 && page.messages.every(m => !m.fromIndex && !m.deletedAt) && linkRequests.length === 3, `${page.count} messages, ${JSON.stringify(linkRequests)}`);
+  const found = await vault.search('needle', { limit: 200 });
+  // Every hundredth message carries the word, and those up to 700 have a tombstone.
+  check(
+    'a search that opens every record finds them all and knows which are deleted',
+    found.hits.length === 12 && found.scanned === 1203 && found.partial === false && found.hits.filter(h => h.deletedAt).length === 7,
+    JSON.stringify({ hits: found.hits.length, scanned: found.scanned, partial: found.partial }),
+  );
+  // 1900 records were opened in all. One request per record would be 1900 requests, and 32 at a time about 60.
+  check(
+    'the number of link requests is bounded by batches of 500',
+    linkRequests.length >= 4 && linkRequests.length <= 6 && linkRequests.every(n => n <= 500) && refusedLinks === 0,
+    JSON.stringify(linkRequests),
+  );
+  const oversized = await fetch(`${origin}/big/links`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ employeeId: 'big', keys: Object.keys(big).slice(0, 501) }),
+  });
+  // The test server enforces the limit, so a bridge that sent a larger batch would have failed the checks above.
+  check('a link request over 500 keys is refused', oversized.status === 400 && refusedLinks === 1, `HTTP ${oversized.status}`);
+
+  failLinks = 1;
+  const failed = await vault.getMessageHistory('big', '8', 2).catch(error => error);
+  // Nothing in the short chat was opened before, so the record needs a link, and the server refuses that one request.
+  check('a failed link request fails the call', failed instanceof Error && /could not be opened/.test(failed.message) && failLinks === 0, String(failed?.message ?? JSON.stringify(failed)));
+  const recovered = await vault.getMessageHistory('big', '8', 2).catch(error => error);
+  // The failure was not kept as an answer about the record, so the same call asks for the link again.
+  check('the next call asks again and reads the record', recovered?.current?.text === 'short 2', String(recovered?.message ?? JSON.stringify(recovered)));
+
+  linkRequests.length = 0;
+  await Promise.all([vault.getMessageHistory('big', '8', 1), vault.getMessageHistory('big', '8', 3)]);
+  // Both calls reach their record in the same turn of the event loop, before the pending link request is sent.
+  check('two lookups made together share one link request', JSON.stringify(linkRequests) === '[2]', JSON.stringify(linkRequests));
+}
 
 server.close();
 // The 2026-09-16 review: the dialog facts the archive used to drop.
@@ -367,8 +492,10 @@ const paged = payload(25);
 check('a page says whether there is more and where to continue', paged?.count === 1 && paged.more === true && paged.nextBefore === '2026-09-01T14:07:00Z' && paged.nextAfter === null, JSON.stringify(paged));
 const gap = payload(26)?.messages;
 check('a message missing from the bundle is read from the index, marked fromIndex', gap?.length === 1 && gap[0].msgId === 70 && gap[0].text === 'Ledger closed for July.' && gap[0].sender === 'Nina' && gap[0].fromIndex === true, JSON.stringify(payload(26)));
-check('its history is refused with the reason', replies[27]?.result?.isError === true && /no link to its sealed record/.test(replies[27]?.result?.content?.[0]?.text ?? ''), JSON.stringify(replies[27]?.result));
+// On demand a missing link is the server declining that one key, so the reason given is that the message could not be opened.
+check('its history is refused with the reason', replies[27]?.result?.isError === true && (ONDEMAND ? /could not be opened/ : /no link to its sealed record/).test(replies[27]?.result?.content?.[0]?.text ?? ''), JSON.stringify(replies[27]?.result));
 const gapSearch = payload(28);
 check('search finds it in the index', gapSearch?.hits?.length === 1 && gapSearch.hits[0].fromIndex === true && gapSearch.hits[0].matchedIn === 'text', JSON.stringify(gapSearch));
 
+if (!ONDEMAND && spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--ondemand'], { stdio: 'inherit' }).status !== 0) failures += 1;
 process.exit(failures ? 1 : 0);

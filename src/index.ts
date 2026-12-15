@@ -74,6 +74,7 @@ async function main(): Promise<void> {
 
   if (args.has('--check')) {
     const vault = await openVault(cfg);
+    process.stderr.write(`tgcerber-mcp: bundle received: ${vault.organization.name}, ${vault.accounts.length} account(s); loading them\n`);
     await vault.warmUp();
     const accounts = await vault.listAccounts();
     process.stderr.write(`tgcerber-mcp: ${vault.organization.name} (${vault.organization.orgId}) — ${accounts.length} readable account(s)\n`);

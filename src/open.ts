@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { Vault, WrongPasswordError, fetchBundle } from './vault.js';
+import { Vault, WrongPasswordError, fetchBundle, fetchLinks } from './vault.js';
 
 export interface Config {
   archiveUrl: string;
@@ -43,7 +43,12 @@ export async function openVault({ archiveUrl, token, password, refreshMs }: Conf
   try {
     // The bundle is fetched again while serving, so an archive that grows after the bridge started
     // — the live tap seals messages every few seconds — is read as it is now, not as it was.
-    return await Vault.open(bundle, password, { refetch: () => fetchBundle(archiveUrl, token), refreshMs, fetchMs });
+    return await Vault.open(bundle, password, {
+      refetch: () => fetchBundle(archiveUrl, token),
+      links: (employeeId, keys) => fetchLinks(archiveUrl, token, employeeId, keys),
+      refreshMs,
+      fetchMs,
+    });
   } catch (error) {
     if (error instanceof WrongPasswordError) throw new Error('wrong archive password');
     throw error;

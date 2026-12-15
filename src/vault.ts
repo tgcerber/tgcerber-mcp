@@ -76,7 +76,7 @@ export interface Account {
   name: string;
   phoneNumber: string;
   manifests: string[];
-  objects: Record<string, string>;
+  objects?: Record<string, string>;
   /** Per chat, whether a sweep has read the history down to the first message. Bundle v2. */
   coverage?: Record<string, { complete: boolean }>;
   /**
@@ -97,6 +97,7 @@ export interface Bundle {
   organization: { orgId: string; name: string };
   key: { publicKeyB64: string; wrappedPrivateKey: WrappedPrivateKey };
   accounts: Account[];
+  links?: 'ondemand';
 }
 
 export interface ManifestEntry {
@@ -433,18 +434,22 @@ const DEFAULT_REFRESH_MS = 30_000;
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 
 const FETCH_ATTEMPTS = 3;
+const BUNDLE_TIMEOUT_MS = 120_000;
+const LINKS_TIMEOUT_MS = 60_000;
+const OBJECT_TIMEOUT_MS = 120_000;
+const LINK_BATCH = 500;
+const PROGRESS_MS = 10_000;
 
-/**
- * GET a JSON body, retrying a dropped connection or a 5xx/429 a couple of times. S3 (and the TLS
- * proxies some antivirus products put in front of it) closes a keep-alive socket now and then:
- * opening a large archive 32 objects at a time meets one every few hundred requests, and without a
- * retry that single socket failed the whole open with a bare "fetch failed". `fail` builds the error
- * for a status that is not retried.
- */
-async function getJson<T>(url: string, init: RequestInit | undefined, fail: (res: Response) => Promise<Error>): Promise<T> {
+async function getJson<T>(
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+  fail: (res: Response) => Promise<Error>,
+  timedOut?: string,
+): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
-      const res = await fetch(url, init);
+      const res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
       if (res.ok) return (await res.json()) as T;
       if ((res.status >= 500 || res.status === 429) && attempt < FETCH_ATTEMPTS) {
         await res.body?.cancel().catch(() => {});
@@ -452,8 +457,9 @@ async function getJson<T>(url: string, init: RequestInit | undefined, fail: (res
         throw await fail(res);
       }
     } catch (error) {
-      // fetch() and a body cut off mid-read both reject with a TypeError; anything else is final.
-      if (!(error instanceof TypeError) || attempt >= FETCH_ATTEMPTS) throw error;
+      const late = (error as Error | null)?.name === 'TimeoutError';
+      if (late && timedOut) throw new Error(timedOut);
+      if (!(error instanceof TypeError || late) || attempt >= FETCH_ATTEMPTS) throw error;
     }
     await new Promise(resolve => setTimeout(resolve, 500 * attempt));
   }
@@ -462,15 +468,35 @@ async function getJson<T>(url: string, init: RequestInit | undefined, fail: (res
 const objectFetchFailed = async (res: Response): Promise<Error> => new Error(`Archive object fetch failed: HTTP ${res.status}`);
 
 export async function fetchBundle(archiveUrl: string, token: string): Promise<Bundle> {
+  const url = new URL(archiveUrl);
+  url.searchParams.set('objects', 'ondemand');
   const bundle = await getJson<Bundle>(
-    archiveUrl,
+    url.href,
     { headers: { authorization: `Bearer ${token}` } },
+    BUNDLE_TIMEOUT_MS,
     async res => new Error(`Archive request failed: HTTP ${res.status} ${await res.text().catch(() => '')}`.trim()),
+    `The archive server did not answer within ${BUNDLE_TIMEOUT_MS / 1000} s.`,
   );
   if ((bundle?.v !== 1 && bundle?.v !== 2) || !bundle.key?.publicKeyB64 || !Array.isArray(bundle.accounts)) {
     throw new Error('The archive endpoint returned something that is not a TG Cerber bundle.');
   }
   return bundle;
+}
+
+export async function fetchLinks(archiveUrl: string, token: string, employeeId: string, keys: string[]): Promise<Record<string, string>> {
+  const url = new URL(archiveUrl);
+  url.pathname = url.pathname.replace(/\/archive\/?$/, '/links');
+  const body = await getJson<{ links?: Record<string, string> }>(
+    url.href,
+    {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ employeeId, keys }),
+    },
+    LINKS_TIMEOUT_MS,
+    async res => new Error(`HTTP ${res.status} ${await res.text().catch(() => '')}`.trim()),
+  );
+  return body?.links ?? {};
 }
 
 interface AccountState {
@@ -540,6 +566,7 @@ function waitAtMost(work: Promise<unknown>, ms: number): Promise<void> {
 export class Vault {
   private readonly states = new Map<string, AccountState>();
   private readonly records = new Map<string, Promise<MessageRecord | null>>();
+  private readonly linkBatches = new Map<string, { keys: Set<string>; links: Promise<Record<string, string>> }>();
   /**
    * The last name and handle every Telegram id was ever seen under, across every archive in this
    * bundle. Shared across accounts on purpose: a colleague who deleted their account is anonymous
@@ -564,6 +591,7 @@ export class Vault {
     readonly organization: Bundle['organization'],
     accounts: Account[],
     private readonly refetch: (() => Promise<Bundle>) | null,
+    private readonly links: ((employeeId: string, keys: string[]) => Promise<Record<string, string>>) | null,
     private readonly refreshMs: number,
     private fetchMs: number,
   ) {
@@ -574,12 +602,26 @@ export class Vault {
   static async open(
     bundle: Bundle,
     password: string,
-    opts: { refetch?: () => Promise<Bundle>; refreshMs?: number; fetchMs?: number } = {},
+    opts: {
+      refetch?: () => Promise<Bundle>;
+      links?: (employeeId: string, keys: string[]) => Promise<Record<string, string>>;
+      refreshMs?: number;
+      fetchMs?: number;
+    } = {},
   ): Promise<Vault> {
     await sodium.ready;
     const priv = unwrap(bundle.key.wrappedPrivateKey, password);
     const pub = sodium.from_base64(bundle.key.publicKeyB64, sodium.base64_variants.ORIGINAL);
-    return new Vault(pub, priv, bundle.organization, bundle.accounts, opts.refetch ?? null, opts.refreshMs ?? DEFAULT_REFRESH_MS, opts.fetchMs ?? 0);
+    return new Vault(
+      pub,
+      priv,
+      bundle.organization,
+      bundle.accounts,
+      opts.refetch ?? null,
+      opts.links ?? null,
+      opts.refreshMs ?? DEFAULT_REFRESH_MS,
+      opts.fetchMs ?? 0,
+    );
   }
 
   warmUp(): Promise<void> {
@@ -621,7 +663,7 @@ export class Vault {
     for (const acc of this.accounts) {
       const state = this.state(acc);
       const row = acc.archive ?? null;
-      const base = { account: acc.employeeId, name: acc.name, phoneNumber: acc.phoneNumber, objects: Object.keys(acc.objects).length };
+      const base = { account: acc.employeeId, name: acc.name, phoneNumber: acc.phoneNumber, objects: Object.keys(acc.objects ?? {}).length };
       if (!state.entries) {
         out.push({
           ...base,
@@ -825,7 +867,7 @@ export class Vault {
     }
     const oldestAt = picked.length ? time(picked[0]!) : 0;
     const newestAt = picked.length ? time(picked[picked.length - 1]!) : 0;
-    const records = await mapLimit(picked, e => this.recordOrIndex(acc, e));
+    const records = (await this.recordsFor(acc, picked)).map((r, i) => this.orIndex(r, picked[i]!));
     const messages = await this.withTopics(acc, records.flatMap((r, i) => (r ? [this.toMessage(acc, picked[i]!, r, opts.includeDocumentText)] : [])));
     const oldest = picked[0];
     const newest = picked[picked.length - 1];
@@ -923,30 +965,35 @@ export class Vault {
         .map(m => ({ ...m, at: m.e.date ? Date.parse(m.e.date) || 0 : 0 }))
         .sort((x, y) => y.at - x.at)
         .slice(0, limit);
-      const opened = await mapLimit(newestMatches, m => this.recordOrIndex(acc, m.e));
+      const opened = (await this.recordsFor(acc, newestMatches.map(m => m.e))).map((r, i) => this.orIndex(r, newestMatches[i]!.e));
       opened.forEach((record, i) => {
         const { e, where } = newestMatches[i]!;
         if (record) hits.push({ ...this.toMessage(acc, e, record, opts.includeDocumentText), matchedIn: where.in, snippet: where.snippet });
       });
 
       const newestFirst = sortedByTime(needRecord).reverse();
-      let index = 0;
-      const worker = async (): Promise<void> => {
-        while (index < newestFirst.length) {
-          if (Date.now() > deadline) {
-            partial = true;
-            return;
+      for (let from = 0; from < newestFirst.length && !partial; from += LINK_BATCH) {
+        const batch = newestFirst.slice(from, from + LINK_BATCH);
+        const links = this.linksFor(acc, batch.map(e => e.msgKey));
+        let index = 0;
+        const worker = async (): Promise<void> => {
+          while (index < batch.length) {
+            if (Date.now() > deadline) {
+              partial = true;
+              return;
+            }
+            const at = index++;
+            const e = batch[at]!;
+            const record = await this.recordFor(acc, e.msgKey, links[at]);
+            if (e.text === undefined) scanned += 1;
+            if (!record) continue;
+            if (senderNeedle && !(record.sender ?? '').toLowerCase().includes(senderNeedle)) continue;
+            const where = matchRecord(record, needle);
+            if (where) hits.push({ ...this.toMessage(acc, e, record, opts.includeDocumentText), matchedIn: where.in, snippet: where.snippet });
           }
-          const e = newestFirst[index++]!;
-          const record = await this.recordFor(acc, e.msgKey);
-          if (e.text === undefined) scanned += 1;
-          if (!record) continue;
-          if (senderNeedle && !(record.sender ?? '').toLowerCase().includes(senderNeedle)) continue;
-          const where = matchRecord(record, needle);
-          if (where) hits.push({ ...this.toMessage(acc, e, record, opts.includeDocumentText), matchedIn: where.in, snippet: where.snippet });
-        }
-      };
-      await Promise.all(Array.from({ length: Math.min(FETCH_CONCURRENCY, newestFirst.length) }, worker));
+        };
+        await Promise.all(Array.from({ length: Math.min(FETCH_CONCURRENCY, batch.length) }, worker));
+      }
       if (partial) break;
     }
     hits.sort((a, b) => Date.parse(b.date ?? '') - Date.parse(a.date ?? ''));
@@ -960,7 +1007,7 @@ export class Vault {
     const direct = entries.find(e => e.msgId === msgId);
     if (direct) return direct;
     const legacy = entries.filter(e => e.msgId == null && e.type !== 'members');
-    const records = await mapLimit(legacy, e => this.recordFor(acc, e.msgKey));
+    const records = await this.recordsFor(acc, legacy);
     const at = records.findIndex(r => r?.msgId === msgId);
     if (at >= 0) return legacy[at]!;
     throw new NotFoundError(`No message ${msgId} in that chat of ${acc.name}'s archive.`);
@@ -973,7 +1020,7 @@ export class Vault {
     const entry = await this.entryByMsgId(acc, entries, msgId);
     const current = await this.recordFor(acc, entry.msgKey);
     if (!current) throw this.unreadable(acc, entry, msgId);
-    const olders = await mapLimit(entry.versions ?? [], v => this.recordFor(acc, v.msgKey));
+    const olders = await this.recordsFor(acc, entry.versions ?? []);
     const versions = olders.flatMap(r =>
       r ? [{ text: r.text ?? '', capturedAt: r.capturedAt ?? null, editDate: r.editDate ?? null, ...(r.mediaType ? { media: mediaInfo(r) } : {}) }] : [],
     );
@@ -1004,7 +1051,7 @@ export class Vault {
     if (type === 'channel') throw new NotFoundError(`"${title}" is a broadcast channel; subscriber lists are not archived (Telegram shows them to admins only).`);
 
     const snapshotEntries = sortedByTime(entries.filter(e => e.type === 'members'));
-    const snapshots = (await mapLimit(snapshotEntries.slice(-30), e => this.recordFor(acc, e.msgKey) as Promise<MembersSnapshot | null>)).filter(
+    const snapshots = ((await this.recordsFor(acc, snapshotEntries.slice(-30))) as Array<MembersSnapshot | null>).filter(
       (s): s is MembersSnapshot => Boolean(s && Array.isArray(s.members)),
     );
     for (const snap of snapshots) {
@@ -1015,7 +1062,7 @@ export class Vault {
     const capturedMs = capturedAt ? Date.parse(capturedAt) : Number.NEGATIVE_INFINITY;
 
     const serviceEntries = sortedByTime(entries.filter(e => e.type === 'service'));
-    const serviceRecords = await mapLimit(serviceEntries, e => this.recordFor(acc, e.msgKey));
+    const serviceRecords = await this.recordsFor(acc, serviceEntries);
     const events: Array<{ record: MessageRecord; event: ServiceEvent; ms: number }> = [];
     serviceRecords.forEach((r, i) => {
       if (!r?.event) return;
@@ -1108,9 +1155,15 @@ export class Vault {
     if ((record.mediaBytes ?? 0) > MAX_MEDIA_BYTES) {
       return { info, message, reason: 'too_large', ...(record.documentText ? { text: record.documentText } : {}) };
     }
-    const url = acc.objects[mediaKey];
-    if (!url) throw new NotFoundError(`The file of message ${msgId} is not in this bundle; restart the bridge to fetch a fresh one.`);
-    const body = await getJson<{ envelope?: MediaEnvelope }>(url, undefined, objectFetchFailed);
+    const url = await this.linkFor(acc, mediaKey);
+    if (!url) {
+      throw new NotFoundError(
+        acc.objects
+          ? `The file of message ${msgId} is not in this bundle; restart the bridge to fetch a fresh one.`
+          : `The server gave no link to the file of message ${msgId}; ask again in a minute.`,
+      );
+    }
+    const body = await getJson<{ envelope?: MediaEnvelope }>(url, undefined, OBJECT_TIMEOUT_MS, objectFetchFailed);
     if (!body?.envelope) throw new Error('Archive object is not a sealed file.');
     const bytes = openMedia(body.envelope, this.pub, this.priv, mediaKey);
     const mimeType = record.mimeType ?? sniffMime(bytes) ?? 'application/octet-stream';
@@ -1170,13 +1223,13 @@ export class Vault {
       .filter(e => e.type === 'service')
       .sort((a, b) => Number(named(b)) - Number(named(a)) || time(b) - time(a))
       .slice(0, TOPIC_SERVICE_MAX);
-    const records = await mapLimit(service, async (e): Promise<TopicServiceRecord | null> => {
-      const r = await this.recordFor(acc, e.msgKey);
+    const records = (await this.recordsFor(acc, service)).map((r, i): TopicServiceRecord | null => {
       if (!r) return null;
+      const e = service[i]!;
       const event = r.event as { kind?: string; title?: string } | undefined;
       return { msgId: r.msgId ?? e.msgId ?? null, date: r.date ?? null, action: r.action, actionTitle: r.actionTitle ?? null, event, topicId: knownTopic(this.topicAt(e, table), r.topicId) };
     });
-    const url = pointer?.topicsKey ? state.account.objects[pointer.topicsKey] : undefined;
+    const url = pointer?.topicsKey ? await this.linkFor(acc, pointer.topicsKey) : undefined;
     const sealed = url ? await this.openJson<unknown>(url).catch(() => null) : null;
     const opened = records.filter((r): r is TopicServiceRecord => r !== null);
     const data: ForumData = { entries, pointer, table: withTopicRoots(table, topicRoots(opened)), names: topicNames(sealed, opened) };
@@ -1314,6 +1367,8 @@ export class Vault {
     const acc = state.account;
     const urls = acc.manifests;
     const keys = urls.map(keyOf);
+    let read = 0;
+    let reported = started;
     const shards = await mapLimit(urls, async (url, i) => {
       const key = keys[i]!;
       const cached = i !== urls.length - 1 ? state.shards.get(key) : undefined;
@@ -1321,6 +1376,11 @@ export class Vault {
       const opened = await this.openJson<ManifestShard>(url);
       const shard: ManifestShard = { objects: packEntries(opened?.objects ?? [], this.intern), chats: opened?.chats ?? {} };
       state.shards.set(key, shard);
+      read += 1;
+      if (first && Date.now() - reported >= PROGRESS_MS) {
+        reported = Date.now();
+        process.stderr.write(`tgcerber-mcp: ${acc.name}: ${read} of ${urls.length} manifest shards read\n`);
+      }
       return shard;
     });
     const listed = new Set(keys);
@@ -1338,7 +1398,7 @@ export class Vault {
     const deletedAnywhere = new Map<number, string>();
     const deletedInChat = new Map<string, string>();
     if (tombstones.length) {
-      const records = await mapLimit(tombstones, e => this.recordFor(acc, e.msgKey) as Promise<DeletionRecord | null>);
+      const records = (await this.recordsFor(acc, tombstones)) as Array<DeletionRecord | null>;
       for (const rec of records) {
         if (!rec?.deletedAt) continue;
         for (const id of rec.msgIds ?? []) {
@@ -1358,7 +1418,7 @@ export class Vault {
       anyDeleted ? (deletedInChat.get(`${e.chatId}:${e.msgId}`) ?? (e.msgId != null ? deletedAnywhere.get(e.msgId) : undefined) ?? null) : null,
     );
     let notInBundle = 0;
-    for (const e of entries) if (isMessage(e) && !acc.objects[e.msgKey]) notInBundle += 1;
+    if (acc.objects) for (const e of entries) if (isMessage(e) && !acc.objects[e.msgKey]) notInBundle += 1;
     state.entries = entries;
     state.notInBundle = notInBundle;
     state.stale = state.generation !== generation;
@@ -1374,7 +1434,7 @@ export class Vault {
     for (const e of all) if (e.msgId != null) withIds.add(chatKey(e));
     const legacy = all.filter(e => e.msgId == null && e.type !== 'deletion' && e.type !== 'members' && withIds.has(chatKey(e)));
     if (!legacy.length) return;
-    const records = await mapLimit(legacy, e => this.recordFor(acc, e.msgKey));
+    const records = await this.recordsFor(acc, legacy);
     records.forEach((r, i) => {
       if (!r) return;
       this.noteIdentity(r.senderId, r.sender, r.senderUsername, r.date);
@@ -1384,22 +1444,59 @@ export class Vault {
     });
   }
 
-  private recordFor(acc: Account, msgKey: string): Promise<MessageRecord | null> {
+  private linkFor(acc: Account, key: string): Promise<string | undefined> {
+    const { account } = this.state(acc);
+    if (account.objects) return Promise.resolve(account.objects[key]);
+    const resolve = this.links;
+    if (!resolve) return Promise.resolve(undefined);
+    const id = account.employeeId;
+    let batch = this.linkBatches.get(id);
+    if (!batch || (batch.keys.size >= LINK_BATCH && !batch.keys.has(key))) {
+      const keys = new Set<string>();
+      const links = new Promise<void>(flush => setImmediate(flush))
+        .then(() => {
+          if (this.linkBatches.get(id)?.keys === keys) this.linkBatches.delete(id);
+          return resolve(id, [...keys]);
+        })
+        .catch((e): Record<string, string> => {
+          process.stderr.write(`tgcerber-mcp: link request for ${account.name} failed: ${e instanceof Error ? e.message : String(e)}\n`);
+          return {};
+        });
+      batch = { keys, links };
+      this.linkBatches.set(id, batch);
+    }
+    batch.keys.add(key);
+    return batch.links.then(links => links[key]);
+  }
+
+  private linksFor(acc: Account, msgKeys: string[]): Array<Promise<string | undefined> | undefined> {
+    return msgKeys.map(key => (this.records.has(key) ? undefined : this.linkFor(acc, key)));
+  }
+
+  private async recordsFor(acc: Account, entries: Array<{ msgKey: string }>): Promise<Array<MessageRecord | null>> {
+    const out: Array<MessageRecord | null> = [];
+    for (let from = 0; from < entries.length; from += LINK_BATCH) {
+      const keys = entries.slice(from, from + LINK_BATCH).map(e => e.msgKey);
+      const links = this.linksFor(acc, keys);
+      out.push(...(await mapLimit(keys, (key, i) => this.recordFor(acc, key, links[i]))));
+    }
+    return out;
+  }
+
+  private recordFor(acc: Account, msgKey: string, link?: Promise<string | undefined>): Promise<MessageRecord | null> {
     let pending = this.records.get(msgKey);
     if (!pending) {
-      const url = this.state(acc).account.objects[msgKey];
-      if (!url) return Promise.resolve(null);
-      pending = this.openJson<MessageRecord>(url).catch(() => {
+      const forget = (): null => {
         this.records.delete(msgKey);
         return null;
-      });
+      };
+      pending = (link ?? this.linkFor(acc, msgKey)).then(url => (url ? this.openJson<MessageRecord>(url).catch(forget) : forget()));
       this.records.set(msgKey, pending);
     }
     return pending;
   }
 
-  private async recordOrIndex(acc: Account, e: ManifestEntry): Promise<MessageRecord | null> {
-    const record = await this.recordFor(acc, e.msgKey);
+  private orIndex(record: MessageRecord | null, e: ManifestEntry): MessageRecord | null {
     if (record || e.text === undefined) return record;
     return {
       chatId: e.chatId,
@@ -1423,7 +1520,7 @@ export class Vault {
   }
 
   private unreadable(acc: Account, e: ManifestEntry, msgId: number): NotFoundError {
-    if (acc.objects[e.msgKey]) return new NotFoundError(`Message ${msgId} could not be opened.`);
+    if (!acc.objects || acc.objects[e.msgKey]) return new NotFoundError(`Message ${msgId} could not be opened.`);
     return new NotFoundError(
       `Message ${msgId} is in the archive index, but the server handed this bridge no link to its sealed record: for a large account it ` +
         'hands out links to the newest objects only. get_chat_messages and search_messages return its text from the index (fromIndex: true); ' +
@@ -1432,7 +1529,7 @@ export class Vault {
   }
 
   private async openJson<T>(url: string): Promise<T> {
-    const body = await getJson<{ sealedB64?: string }>(url, undefined, objectFetchFailed);
+    const body = await getJson<{ sealedB64?: string }>(url, undefined, OBJECT_TIMEOUT_MS, objectFetchFailed);
     if (!body?.sealedB64) throw new Error('Archive object is not a sealed message.');
     const sealed = sodium.from_base64(body.sealedB64, sodium.base64_variants.ORIGINAL);
     const opened = sodium.crypto_box_seal_open(sealed, this.pub, this.priv);

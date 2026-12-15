@@ -45,11 +45,15 @@ Verify: `node dist/index.js --version` prints a version.
 TGCERBER_ARCHIVE_URL="…" TGCERBER_TOKEN="…" TGCERBER_VAULT_PASSWORD_FILE="/path/to/pw" node dist/index.js --check
 ```
 
-Expected on stderr: the organization name and a list of readable accounts with object counts.
+Expected on stderr: a line with the organization name and the number of accounts as soon as the server has answered,
+a line per account as it finishes loading (and, for a large one, how many of its index shards are read, every ten
+seconds), then the list of readable accounts with their counts.
 Failure modes and what they mean:
 
 - `TGCERBER_… is not set` — an input is missing; go back to step 1.
 - `Archive request failed: HTTP 401` — the token is wrong, revoked, or the issuing admin lost access. The user must issue a new connection in the console.
+- `The archive server did not answer within 120 s` — the server is busy or unreachable; the request is not repeated. Run the check again.
+- `Archive request failed: HTTP 409` — this bridge is older than 0.8.0 and the archive is too large for it. Update the bridge.
 - `wrong archive password` — the password is wrong. Do not retry blindly; ask the user.
 - `0 readable account(s)` — the token's scope has no archives yet (no backup has run, or the admin selected accounts without archives). Nothing to fix here; wait for a backup.
 
@@ -97,6 +101,13 @@ account first, and holds message text outside the JavaScript heap; an account wi
 a minute and a quarter to load and about 250 MB of heap. Until an account has loaded, `list_accounts` reports it with
 `loading: true`.
 
+Links: since 0.8.0 the bridge asks the server for the archive list without a link to every object
+(`?objects=ondemand` on the archive URL) and requests presigned links as it opens records, up to 500 keys in one
+request, from the `links` endpoint beside the archive endpoint (`…/local/archive` becomes `…/local/links`). A message
+of any age then opens from its sealed record, and `notInBundle` is 0. Links are used at once and not kept. A server
+that does not know the parameter answers with its links inside the list, as before, and the bridge reads that too.
+Every request has a deadline: 120 s for the list, 60 s for links, 120 s for one object.
+
 Memory: every MCP client session starts its own bridge. A bridge downloads the archive only when a tool is first
 called, into a child process of its own, and ends that process after `TGCERBER_IDLE_SECONDS` (default 900, 0 = never)
 without a tool call, which hands all of its memory back; the next call starts it again. An idle bridge is a single
@@ -106,7 +117,7 @@ Node process of about 70 MB.
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `list_accounts` | — | accounts in scope, each with its archive state: messages, media, size, when it last received a message, and — while a sweep is filling it — chats read of total. `archive.messages` and `archive.media` are the same counts `list_chats` reports; `archive.sealedObjects` is the raw object count in the vault, larger because it counts every version of an edited message, member snapshots and service rows. `loading: true` (with `chats` and the counts null) while the account is still loading; `notInBundle` counts its messages whose sealed record the server gave no link for — those are read from the archive index and marked `fromIndex: true` |
+| `list_accounts` | — | accounts in scope, each with its archive state: messages, media, size, when it last received a message, and — while a sweep is filling it — chats read of total. `archive.messages` and `archive.media` are the same counts `list_chats` reports; `archive.sealedObjects` is the raw object count in the vault, larger because it counts every version of an edited message, member snapshots and service rows. `loading: true` (with `chats` and the counts null) while the account is still loading; `notInBundle` counts its messages whose sealed record the server gave no link for — those are read from the archive index and marked `fromIndex: true`; it is 0 when the server hands out links on demand |
 | `list_folders` | `account?` | the owner's Telegram folders and how many archived chats each holds |
 | `list_chats` | `account?`, `folder?`, `unreadOnly?` | chats newest first: id, title, type, folders, message / media / deleted / edited counts, oldest archived message, `historyComplete`, for groups `members` (the count in the last recorded member list), `autoDelete` (Telegram's disappearing-message timer: `{enabled, seconds, seenAt}`, `{enabled:false}` when off, `null` when the archive has never looked), `unread` (`{count, mentions, lastReadMsgId, lastReadAt, seenAt}`), `mediaPolicy`, and `forum` (true for a Telegram group with topics) |
 | `list_chat_members` | `account`, `chat` | everyone in a group — silent members included — with name, username, id, role (owner / admin / member / restricted), join date and inviter, as of the last full check (`capturedAt`); `former` lists people who left or were removed (when and how, from earlier lists and service rows); `changesSince` the joins and leaves seen after the snapshot; `note` when the answer is partial |
@@ -166,7 +177,7 @@ npm run check   # typecheck
 npm run build   # emit dist/
 ```
 
-Source layout: `src/vault.ts` (fetch, unwrap, open, query), `src/server.ts` (MCP tools), `src/index.ts` (CLI and stdio transport). No network access besides the archive endpoint and the presigned object URLs it returns. `npm test` builds and runs `test/selftest.mjs`: a throwaway archive sealed with real libsodium in the server's wire format, served locally, read through every tool over stdio.
+Source layout: `src/vault.ts` (fetch, unwrap, open, query), `src/server.ts` (MCP tools), `src/index.ts` (CLI and stdio transport). No network access besides the archive endpoint, the links endpoint beside it and the presigned object URLs they return. `npm test` builds and runs `test/selftest.mjs`: a throwaway archive sealed with real libsodium in the server's wire format, served locally, read through every tool over stdio, once from a server that puts every link in the list and once from one that hands them out on demand.
 
 Document text is extracted with `pdf-parse`, `mammoth` and `xlsx` when a document's record does not already carry it (the server extracts at archive time since 2026-09-10).
 

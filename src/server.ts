@@ -75,7 +75,8 @@ export function createServer(vault: <T>(use: (v: Vault) => Promise<T>) => Promis
         'version of an edited message, member-list snapshots and service rows. Right after the bridge starts, a large ' +
         'account may still be loading: it answers loading: true with chats, archive.messages and archive.media null; ' +
         'ask again in a minute. notInBundle counts the messages the server handed no link for (for a large account ' +
-        'it hands out links to the newest objects only); those are read from the archive index, marked fromIndex: true.',
+        'it hands out links to the newest objects only); those are read from the archive index, marked fromIndex: true. ' +
+        'It is 0 when the server hands out links on demand.',
       inputSchema: {},
     },
     async () => guarded(async () => vault(v => v.listAccounts())),
