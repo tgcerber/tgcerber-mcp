@@ -260,7 +260,7 @@ const check = (name, ok, detail = '') => {
 const good = await run(['--check']);
 check('--check reads the archive', good.code === 0 && /1 readable account/.test(good.err), good.err.trim());
 // The bundle line is written before any account is loaded, so it comes ahead of the account's own line.
-check('--check reports the bundle before the accounts load', /bundle received: Self Test, 1 account\(s\)[^]*Alex Kade: \d+ archive entries ready/.test(good.err), good.err.trim());
+check('--check reports the bundle before the accounts load', /asking the server for the archive list[^]*bundle received: Self Test, 1 account\(s\)[^]*Alex Kade: \d+ archive entries ready/.test(good.err), good.err.trim());
 
 const wrongPassword = await run(['--check'], { TGCERBER_VAULT_PASSWORD: 'not-it' });
 check('wrong password is refused', wrongPassword.code === 1 && /wrong archive password/.test(wrongPassword.err), wrongPassword.err.trim());
@@ -365,8 +365,9 @@ const folders = payload(10);
 check('folders are listed', Array.isArray(folders) && folders.length === 1 && folders[0].folder === 'Partners' && folders[0].chats === 1, JSON.stringify(folders));
 check('limit 0 is refused by the schema', replies[11]?.error?.code === -32602 || replies[11]?.result?.isError === true, JSON.stringify(replies[11]));
 const accounts = payload(12);
-// On demand the server signs whatever it holds, so the bridge has nothing to count as left out of the bundle.
-check('accounts carry the archive state', accounts?.[0]?.archive?.messages === 9 && accounts[0].notInBundle === (ONDEMAND ? 0 : 1) && accounts[0].loading === undefined && accounts[0].archive.liveArchive === true, JSON.stringify(accounts));
+// On demand the server signs whatever it holds, so the bridge has nothing to count as left out of the bundle,
+// and the list carries no links whose number could be reported as objects.
+check('accounts carry the archive state', accounts?.[0]?.archive?.messages === 9 && accounts[0].notInBundle === (ONDEMAND ? 0 : 1) && 'objects' in accounts[0] === !ONDEMAND && accounts[0].loading === undefined && accounts[0].archive.liveArchive === true, JSON.stringify(accounts));
 const members = payload(13);
 check(
   'a group lists its members, the silent one included, and applies the leave seen after the snapshot',
@@ -402,12 +403,38 @@ if (!ONDEMAND) {
   const origin = `http://127.0.0.1:${server.address().port}`;
   const vault = await openVault({ archiveUrl: `${origin}/big/archive`, token: TOKEN, password: PASSWORD, refreshMs: 3_600_000, idleMs: 0 });
   linkRequests.length = 0;
+  failLinks = 1;
   await vault.warmUp();
-  // 700 tombstones are asked for 500 keys at a time.
+  const unloaded = (await vault.listAccounts({ waitMs: 0 }))[0];
+  // The first request for tombstone links was refused. A load that went on without them would show deleted messages as present.
+  check(
+    'an account whose tombstone links were refused is not loaded and says why',
+    /did not hand out links to the messages \(HTTP 403/.test(unloaded?.loadError ?? '') && unloaded.loading === undefined && unloaded.chats === null && failLinks === 0,
+    JSON.stringify(unloaded),
+  );
+  // Listing the accounts started the next attempt, and the server answers link requests again.
+  await vault.warmUp();
+  const longThread = (await vault.listChats('big')).find(c => c.chat === '7');
+  check('the next attempt loads it with every tombstone applied', longThread?.deleted === 700 && (await vault.listAccounts({ waitMs: 0 }))[0].loadError === undefined, JSON.stringify(longThread));
+  // 700 tombstones are asked for 500 keys at a time. The refused request is not in this count.
   check('loading an account asks for tombstone links in batches', linkRequests.length === 2, JSON.stringify(linkRequests));
+
+  failLinks = 1;
+  const refusedPage = await vault.getMessages('big', '7', { limit: 500 }).catch(error => error);
+  // The index holds no text for this chat, so without links there is nothing truthful to return.
+  check('a page the index has no text for fails while links are refused', refusedPage instanceof Error && /did not hand out links to the messages \(HTTP 403/.test(refusedPage.message), String(refusedPage?.message ?? JSON.stringify(refusedPage)));
+  failLinks = 1;
+  const indexPage = await vault.getMessages('big', '8', { limit: 10 });
+  // The index holds the text of the short chat, so the page is served from it and marked.
+  check('a page the index has the text for is served from the index meanwhile', indexPage.count === 3 && indexPage.messages.every(m => m.fromIndex === true) && failLinks === 0, JSON.stringify(indexPage.messages));
   const page = await vault.getMessages('big', '7', { limit: 500 });
   // The page is the newest 500 messages, and the tombstones cover only messages 1 to 700.
   check('a page of 500 opens from sealed records with one link request', page.count === 500 && page.messages.every(m => !m.fromIndex && !m.deletedAt) && linkRequests.length === 3, `${page.count} messages, ${JSON.stringify(linkRequests)}`);
+  failLinks = 1;
+  const cut = await vault.search('needle', { limit: 200 });
+  // The page above left the newest 500 records open. The request for the next 500 links is refused, so the search
+  // has read 500 records and the 3 index entries of the short chat, and 5 of those 500 carry the word.
+  check('a search stops at a refused link request and says it is partial', cut.partial === true && cut.scanned === 503 && cut.hits.length === 5, JSON.stringify({ hits: cut.hits.length, scanned: cut.scanned, partial: cut.partial }));
   const found = await vault.search('needle', { limit: 200 });
   // Every hundredth message carries the word, and those up to 700 have a tombstone.
   check(
@@ -432,7 +459,7 @@ if (!ONDEMAND) {
   failLinks = 1;
   const failed = await vault.getMessageHistory('big', '8', 2).catch(error => error);
   // Nothing in the short chat was opened before, so the record needs a link, and the server refuses that one request.
-  check('a failed link request fails the call', failed instanceof Error && /could not be opened/.test(failed.message) && failLinks === 0, String(failed?.message ?? JSON.stringify(failed)));
+  check('a failed link request fails the call', failed instanceof Error && /did not hand out links to the messages \(HTTP 403/.test(failed.message) && failLinks === 0, String(failed?.message ?? JSON.stringify(failed)));
   const recovered = await vault.getMessageHistory('big', '8', 2).catch(error => error);
   // The failure was not kept as an answer about the record, so the same call asks for the link again.
   check('the next call asks again and reads the record', recovered?.current?.text === 'short 2', String(recovered?.message ?? JSON.stringify(recovered)));
@@ -441,6 +468,15 @@ if (!ONDEMAND) {
   await Promise.all([vault.getMessageHistory('big', '8', 1), vault.getMessageHistory('big', '8', 3)]);
   // Both calls reach their record in the same turn of the event loop, before the pending link request is sent.
   check('two lookups made together share one link request', JSON.stringify(linkRequests) === '[2]', JSON.stringify(linkRequests));
+
+  failLinks = 1;
+  const brokenCheck = await run(['--check'], { TGCERBER_ARCHIVE_URL: `${origin}/big/archive` });
+  // The only account of this archive fails to load, so the check must not pass.
+  check(
+    '--check exits with code 1 and gives the reason on the line of the account that did not load',
+    brokenCheck.code === 1 && /Big Account {2}\S+ {2}big {2}NOT LOADED: The server did not hand out links to the messages \(HTTP 403/.test(brokenCheck.err) && /1 account\(s\) could not be loaded/.test(brokenCheck.err),
+    brokenCheck.err.trim(),
+  );
 }
 
 server.close();

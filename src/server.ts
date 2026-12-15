@@ -25,7 +25,7 @@ export function createServer(vault: <T>(use: (v: Vault) => Promise<T>) => Promis
         'get_chat_messages answers a page: {messages, count, more, nextBefore, nextAfter}. By default it is the newest `limit` messages of the window; `more` says whether the chat holds messages beyond the returned window in the paging direction, and nextBefore / nextAfter are the timestamps to pass as `before` / `after` to continue (null when the chat holds nothing older / newer). With `after` alone the page is the OLDEST `limit` messages past that point. Messages sent within the same second (an album, for one) are never split across pages.',
         'Forum groups (Telegram groups with topics): list_chats marks them with forum=true; list_topics lists a forum\'s topics with id, title, message count and last message time; every message of a forum carries topicId and topicTitle (General is topic 1). topicId null means the archive cannot tell which topic the message belongs to — it was archived before topics were recorded and Telegram has not been asked yet; it is never guessed. get_chat_messages and search_messages take `topic` (a topic id, or 0 for those undetermined messages).',
         'Group membership: list_chat_members returns everyone in a group (silent members included) with role, join date and inviter as of the last full check (capturedAt), plus former members and the joins/leaves seen since. Service rows (includeService=true) say what happened in `text` and structured in `event` (kind member_added / member_left / member_removed / chat_renamed / photo_changed / message_pinned / …); rows archived before 2026-09-15 have an empty text.',
-        'fromIndex: true on a message means its sealed record was not among the links the server handed this bridge, so text, sender, date, type and file name come from the archive index; its media facts, transcript, document text and earlier versions are not available here, and get_message_history and get_media refuse it.',
+        'fromIndex: true on a message means its sealed record could not be opened, so text, sender, date, type and file name come from the archive index, without its media facts, transcript, document text and earlier versions. With an older server that is permanent for the older messages of a large account, and get_message_history and get_media refuse them. With a server that hands out links on demand it means a link request failed just now, and the next call reads the record.',
       ].join('\n'),
     },
   );
@@ -74,9 +74,11 @@ export function createServer(vault: <T>(use: (v: Vault) => Promise<T>) => Promis
         'archive.sealedObjects is the raw number of objects in the vault, which is larger because it counts every ' +
         'version of an edited message, member-list snapshots and service rows. Right after the bridge starts, a large ' +
         'account may still be loading: it answers loading: true with chats, archive.messages and archive.media null; ' +
-        'ask again in a minute. notInBundle counts the messages the server handed no link for (for a large account ' +
-        'it hands out links to the newest objects only); those are read from the archive index, marked fromIndex: true. ' +
-        'It is 0 when the server hands out links on demand.',
+        'ask again in a minute. loadError in place of loading means the last attempt to load the account failed for the ' +
+        'reason given; the next call tries again. notInBundle counts the messages an older server handed no link for ' +
+        '(for a large account such a server hands out links to the newest objects only); those are read from the archive ' +
+        'index, marked fromIndex: true. A server that hands out links on demand leaves none out, so it is 0, and objects ' +
+        '(the number of links in the list) is absent.',
       inputSchema: {},
     },
     async () => guarded(async () => vault(v => v.listAccounts())),

@@ -31,7 +31,7 @@ Do not ask the user to paste the password into chat if it can be avoided; ask th
 Requires Node.js ≥ 20.
 
 ```sh
-git clone https://github.com/oqtacore/tgcerber-mcp.git
+git clone https://github.com/tgcerber/tgcerber-mcp.git
 cd tgcerber-mcp
 npm install
 npm run build
@@ -45,15 +45,17 @@ Verify: `node dist/index.js --version` prints a version.
 TGCERBER_ARCHIVE_URL="…" TGCERBER_TOKEN="…" TGCERBER_VAULT_PASSWORD_FILE="/path/to/pw" node dist/index.js --check
 ```
 
-Expected on stderr: a line with the organization name and the number of accounts as soon as the server has answered,
-a line per account as it finishes loading (and, for a large one, how many of its index shards are read, every ten
-seconds), then the list of readable accounts with their counts.
+Expected on stderr: `asking the server for the archive list` at once, a line with the organization name and the
+number of accounts as soon as the server has answered, a line per account as it finishes loading (and, for a large
+one, how many of its index shards are read, every ten seconds), then the list of readable accounts with their counts.
+An account that could not be loaded is listed with `NOT LOADED:` and the reason, and the check then exits with code 1.
 Failure modes and what they mean:
 
 - `TGCERBER_… is not set` — an input is missing; go back to step 1.
 - `Archive request failed: HTTP 401` — the token is wrong, revoked, or the issuing admin lost access. The user must issue a new connection in the console.
-- `The archive server did not answer within 120 s` — the server is busy or unreachable; the request is not repeated. Run the check again.
-- `Archive request failed: HTTP 409` — this bridge is older than 0.8.0 and the archive is too large for it. Update the bridge.
+- `The archive server did not answer within 300 s` — the server is busy or unreachable, or it is an older server that does not hand out links on demand and needs longer than that to prepare the list of a large archive. The request is not repeated. Run the check again; if it fails the same way, the server has to be updated.
+- `The server did not hand out links to the messages (…)` — a request for links failed for the reason in the brackets. Run the check again.
+- `Archive request failed: HTTP 409` — this bridge is older than 0.8.0 and the archive is too large for it. Update the bridge: see [Updating](#updating).
 - `wrong archive password` — the password is wrong. Do not retry blindly; ask the user.
 - `0 readable account(s)` — the token's scope has no archives yet (no backup has run, or the admin selected accounts without archives). Nothing to fix here; wait for a backup.
 
@@ -99,14 +101,17 @@ back to back.
 Large archives: the bridge loads each account's archive index in the background as soon as it starts, smallest
 account first, and holds message text outside the JavaScript heap; an account with 2.2 million messages takes about
 a minute and a quarter to load and about 250 MB of heap. Until an account has loaded, `list_accounts` reports it with
-`loading: true`.
+`loading: true`, or with `loadError` and the reason when the last attempt to load it failed; the next call tries again.
 
 Links: since 0.8.0 the bridge asks the server for the archive list without a link to every object
 (`?objects=ondemand` on the archive URL) and requests presigned links as it opens records, up to 500 keys in one
 request, from the `links` endpoint beside the archive endpoint (`…/local/archive` becomes `…/local/links`). A message
 of any age then opens from its sealed record, and `notInBundle` is 0. Links are used at once and not kept. A server
 that does not know the parameter answers with its links inside the list, as before, and the bridge reads that too.
-Every request has a deadline: 120 s for the list, 60 s for links, 120 s for one object.
+Every request has a deadline: 300 s for the list, 60 s for links, 300 s for one object. A request for the list or
+for links that reaches its deadline is not repeated. When links cannot be had, a call fails and says so, except
+that a page of messages is served from the archive index where the index holds the text (`fromIndex: true`), and a
+search returns what it has read with `partial: true`.
 
 Memory: every MCP client session starts its own bridge. A bridge downloads the archive only when a tool is first
 called, into a child process of its own, and ends that process after `TGCERBER_IDLE_SECONDS` (default 900, 0 = never)
@@ -117,7 +122,7 @@ Node process of about 70 MB.
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `list_accounts` | — | accounts in scope, each with its archive state: messages, media, size, when it last received a message, and — while a sweep is filling it — chats read of total. `archive.messages` and `archive.media` are the same counts `list_chats` reports; `archive.sealedObjects` is the raw object count in the vault, larger because it counts every version of an edited message, member snapshots and service rows. `loading: true` (with `chats` and the counts null) while the account is still loading; `notInBundle` counts its messages whose sealed record the server gave no link for — those are read from the archive index and marked `fromIndex: true`; it is 0 when the server hands out links on demand |
+| `list_accounts` | — | accounts in scope, each with its archive state: messages, media, size, when it last received a message, and — while a sweep is filling it — chats read of total. `archive.messages` and `archive.media` are the same counts `list_chats` reports; `archive.sealedObjects` is the raw object count in the vault, larger because it counts every version of an edited message, member snapshots and service rows. `loading: true` (with `chats` and the counts null) while the account is still loading, or `loadError` with the reason when the last attempt to load it failed (the next call tries again); `notInBundle` counts its messages whose sealed record the server gave no link for — those are read from the archive index and marked `fromIndex: true`; it is 0 when the server hands out links on demand |
 | `list_folders` | `account?` | the owner's Telegram folders and how many archived chats each holds |
 | `list_chats` | `account?`, `folder?`, `unreadOnly?` | chats newest first: id, title, type, folders, message / media / deleted / edited counts, oldest archived message, `historyComplete`, for groups `members` (the count in the last recorded member list), `autoDelete` (Telegram's disappearing-message timer: `{enabled, seconds, seenAt}`, `{enabled:false}` when off, `null` when the archive has never looked), `unread` (`{count, mentions, lastReadMsgId, lastReadAt, seenAt}`), `mediaPolicy`, and `forum` (true for a Telegram group with topics) |
 | `list_chat_members` | `account`, `chat` | everyone in a group — silent members included — with name, username, id, role (owner / admin / member / restricted), join date and inviter, as of the last full check (`capturedAt`); `former` lists people who left or were removed (when and how, from earlier lists and service rows); `changesSince` the joins and leaves seen after the snapshot; `note` when the answer is partial |
@@ -167,6 +172,21 @@ The server holds the organization's X25519 public key, the private key wrapped u
 - Do not commit the token or password to any repository, dotfile in version control, or shell history you cannot clear.
 - Do not run this on a shared machine where other users can read the client's config or the password file.
 - Do not expose this server over the network; it is stdio-only by design. For a hosted connector the console offers a separate **Cloud** mode with a different trust model.
+
+## Updating
+
+In the folder the bridge was cloned into:
+
+```sh
+git pull
+npm install
+npm run build
+node dist/index.js --version
+```
+
+The last command prints the version now installed. Then restart the MCP client (Claude Desktop, Claude Code), so
+that it starts the new build. The folder should follow `https://github.com/tgcerber/tgcerber-mcp.git`;
+`git remote -v` shows what it follows.
 
 ---
 

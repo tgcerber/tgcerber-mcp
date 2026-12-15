@@ -25,8 +25,9 @@ import type { AccountListing } from './vault.js';
 const VERSION: string = (createRequire(import.meta.url)('../package.json') as { version: string }).version;
 
 function describeArchive(a: AccountListing): string {
+  if (a.loadError) return `NOT LOADED: ${a.loadError}`;
   const s = a.archive;
-  if (!s) return `${a.objects} objects`;
+  if (!s) return a.objects === undefined ? `${a.chats} chats` : `${a.objects} objects`;
   const parts = [`${s.messages} messages`, `${s.media} media`, `${Math.round(s.bytes / 1024 / 1024)} MB`];
   if (s.running) {
     parts.push(`READING HISTORY ${s.running.dialogsDone}${s.running.dialogsTotal ? `/${s.running.dialogsTotal}` : ''} chats`);
@@ -73,12 +74,15 @@ async function main(): Promise<void> {
   const cfg = config();
 
   if (args.has('--check')) {
+    process.stderr.write('tgcerber-mcp: asking the server for the archive list\n');
     const vault = await openVault(cfg);
     process.stderr.write(`tgcerber-mcp: bundle received: ${vault.organization.name}, ${vault.accounts.length} account(s); loading them\n`);
     await vault.warmUp();
-    const accounts = await vault.listAccounts();
+    const accounts = await vault.listAccounts({ waitMs: 0 });
     process.stderr.write(`tgcerber-mcp: ${vault.organization.name} (${vault.organization.orgId}) — ${accounts.length} readable account(s)\n`);
     for (const a of accounts) process.stderr.write(`  ${a.name}  ${a.phoneNumber}  ${a.account}  ${describeArchive(a)}\n`);
+    const failed = accounts.filter(a => a.loadError).length;
+    if (failed) fail(`${failed} account(s) could not be loaded`);
     return;
   }
 
