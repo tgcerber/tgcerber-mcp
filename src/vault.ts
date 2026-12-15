@@ -388,6 +388,7 @@ export interface MessagePage {
   more: boolean;
   nextBefore: string | null;
   nextAfter: string | null;
+  unreadable?: number;
 }
 
 export interface SearchHit extends Message {
@@ -486,14 +487,18 @@ export async function fetchBundle(archiveUrl: string, token: string): Promise<Bu
   return bundle;
 }
 
-export async function fetchLinks(archiveUrl: string, token: string, employeeId: string, keys: string[]): Promise<Record<string, string>> {
+export function linksUrl(archiveUrl: string): string {
   const url = new URL(archiveUrl);
   if (!/\/archive\/?$/.test(url.pathname)) {
-    throw new Error('TGCERBER_ARCHIVE_URL does not end in /archive, so the address for link requests cannot be derived from it');
+    throw new Error('TGCERBER_ARCHIVE_URL does not end in /archive, so the address for link requests cannot be derived from it.');
   }
   url.pathname = url.pathname.replace(/\/archive\/?$/, '/links');
-  const body = await getJson<{ links?: Record<string, string> }>(
-    url.href,
+  return url.href;
+}
+
+export async function fetchLinks(archiveUrl: string, token: string, employeeId: string, keys: string[]): Promise<Record<string, string>> {
+  const body = await getJson<{ links?: unknown }>(
+    linksUrl(archiveUrl),
     {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
@@ -503,7 +508,11 @@ export async function fetchLinks(archiveUrl: string, token: string, employeeId: 
     async res => new Error(`HTTP ${res.status} ${(await res.text().catch(() => '')).slice(0, ERROR_BODY_MAX)}`.trim()),
     `no answer within ${LINKS_TIMEOUT_MS / 1000} s`,
   );
-  return body?.links ?? {};
+  const links = body?.links;
+  if (!links || typeof links !== 'object' || Array.isArray(links) || Object.values(links).some(link => typeof link !== 'string')) {
+    throw new Error('the answer is not a list of links');
+  }
+  return links as Record<string, string>;
 }
 
 interface AccountState {
@@ -879,11 +888,19 @@ export class Vault {
     const newestAt = picked.length ? time(picked[picked.length - 1]!) : 0;
     const records = (await this.recordsFor(acc, picked, true)).map((r, i) => this.orIndex(r, picked[i]!));
     const messages = await this.withTopics(acc, records.flatMap((r, i) => (r ? [this.toMessage(acc, picked[i]!, r, opts.includeDocumentText)] : [])));
+    const unreadable = records.filter(r => !r).length;
     const oldest = picked[0];
     const newest = picked[picked.length - 1];
     const nextBefore = oldest && all.some(e => time(e) < oldestAt) ? (oldest.date ?? null) : null;
     const nextAfter = newest && all.some(e => time(e) > newestAt) ? (newest.date ?? null) : null;
-    return { messages, count: messages.length, more: forward ? nextAfter !== null : nextBefore !== null, nextBefore, nextAfter };
+    return {
+      messages,
+      count: messages.length,
+      more: forward ? nextAfter !== null : nextBefore !== null,
+      nextBefore,
+      nextAfter,
+      ...(unreadable ? { unreadable } : {}),
+    };
   }
 
   async listTopics(account: string, chat: string): Promise<TopicListing> {
@@ -944,6 +961,7 @@ export class Vault {
     let scanned = 0;
     let total = 0;
     let partial = false;
+    let missed = false;
 
     for (const acc of selected) {
       let entries = opts.chat ? await this.inTopic(acc, await this.resolveChat(acc, opts.chat), opts.topic) : await this.entriesFor(acc);
@@ -1000,8 +1018,11 @@ export class Vault {
               partial = true;
               return;
             }
+            if (!record) {
+              missed = true;
+              continue;
+            }
             if (e.text === undefined) scanned += 1;
-            if (!record) continue;
             if (senderNeedle && !(record.sender ?? '').toLowerCase().includes(senderNeedle)) continue;
             const where = matchRecord(record, needle);
             if (where) hits.push({ ...this.toMessage(acc, e, record, opts.includeDocumentText), matchedIn: where.in, snippet: where.snippet });
@@ -1014,7 +1035,7 @@ export class Vault {
     hits.sort((a, b) => Date.parse(b.date ?? '') - Date.parse(a.date ?? ''));
     const page = hits.slice(0, limit);
     for (const acc of selected) await this.withTopics(acc, page.filter(h => h.account === acc.employeeId));
-    return { query, hits: page, scanned, total, partial, accounts: selected.length };
+    return { query, hits: page, scanned, total, partial: partial || missed, accounts: selected.length };
   }
 
   /** Manifests written before 2026-09-10 carry no `msgId`; for those the chat's records are opened and compared. */
@@ -1044,7 +1065,9 @@ export class Vault {
       current: message,
       versions,
       versionsKeptSince: VERSIONS_KEPT_SINCE,
-      ...(!versions.length && message.editedAt
+      ...(olders.some(r => !r)
+        ? { note: `${olders.filter(r => !r).length} earlier version(s) of this message are in the archive but could not be opened.` }
+        : !versions.length && message.editedAt
         ? { note: `Telegram says this message was edited, but its earlier wording was not captured: versions are kept only for edits the archive witnessed after ${VERSIONS_KEPT_SINCE}.` }
         : {}),
     };
@@ -1145,7 +1168,9 @@ export class Vault {
     };
     if (!latest) {
       out.note =
-        "No member list has been recorded for this chat yet: lists are captured by the account's full check (every 24 h, since 2026-09-15). " +
+        (snapshotEntries.length
+          ? 'The member lists recorded for this chat could not be opened. '
+          : "No member list has been recorded for this chat yet: lists are captured by the account's full check (every 24 h, since 2026-09-15). ") +
         'What is shown comes from the joins and leaves the archive witnessed and is not the whole membership.';
     } else if (latest.unavailable) {
       out.note = `Telegram refused the member list at the last check (${latest.unavailable}): the group hides its members from non-admins, or the account is no longer in it. Only changes seen in service messages are listed.`;
@@ -1417,9 +1442,11 @@ export class Vault {
     const tombstones = all.filter(e => e.type === 'deletion');
     const deletedAnywhere = new Map<number, string>();
     const deletedInChat = new Map<string, string>();
+    let unopened = 0;
     if (tombstones.length) {
       const records = (await this.recordsFor(acc, tombstones)) as Array<DeletionRecord | null>;
       for (const rec of records) {
+        if (!rec) unopened += 1;
         if (!rec?.deletedAt) continue;
         for (const id of rec.msgIds ?? []) {
           if (rec.chatId == null || rec.chatId === '') {
@@ -1432,13 +1459,16 @@ export class Vault {
     }
     for (const e of all) this.noteIdentity(e.senderId, e.sender, e.senderUsername, e.date);
 
-    await this.learnLegacyIds(acc, all);
+    unopened += await this.learnLegacyIds(acc, all);
     const anyDeleted = deletedInChat.size > 0 || deletedAnywhere.size > 0;
     const entries = foldVersions(all, e =>
       anyDeleted ? (deletedInChat.get(`${e.chatId}:${e.msgId}`) ?? (e.msgId != null ? deletedAnywhere.get(e.msgId) : undefined) ?? null) : null,
     );
-    let notInBundle = 0;
+    let notInBundle = acc.objects ? 0 : unopened;
     if (acc.objects) for (const e of entries) if (isMessage(e) && !acc.objects[e.msgKey]) notInBundle += 1;
+    if (!acc.objects && notInBundle && notInBundle !== state.notInBundle) {
+      process.stderr.write(`tgcerber-mcp: ${acc.name}: ${notInBundle} records needed for loading could not be opened, so some deletions or old messages may be missing\n`);
+    }
     state.entries = entries;
     state.loadError = null;
     state.notInBundle = notInBundle;
@@ -1450,11 +1480,11 @@ export class Vault {
   }
 
   /** Legacy entries (no `msgId` on the manifest) in a chat the sweep has re-sealed: learn their ids from the records so they fold. */
-  private async learnLegacyIds(acc: Account, all: ManifestEntry[]): Promise<void> {
+  private async learnLegacyIds(acc: Account, all: ManifestEntry[]): Promise<number> {
     const withIds = new Set<string>();
     for (const e of all) if (e.msgId != null) withIds.add(chatKey(e));
     const legacy = all.filter(e => e.msgId == null && e.type !== 'deletion' && e.type !== 'members' && withIds.has(chatKey(e)));
-    if (!legacy.length) return;
+    if (!legacy.length) return 0;
     const records = await this.recordsFor(acc, legacy);
     records.forEach((r, i) => {
       if (!r) return;
@@ -1463,6 +1493,7 @@ export class Vault {
       legacy[i]!.msgId = r.msgId;
       if (r.editDate !== undefined) legacy[i]!.editDate = r.editDate;
     });
+    return records.filter(r => !r).length;
   }
 
   private linkFor(acc: Account, key: string): Promise<string | undefined> {
@@ -1480,7 +1511,8 @@ export class Vault {
           return resolve(id, [...keys]);
         })
         .catch(e => {
-          throw new Error(`The server did not hand out links to the messages (${e instanceof Error ? e.message : String(e)}). Try again in a minute.`);
+          const reason = e instanceof Error ? e.message : String(e);
+          throw new Error(`The server did not hand out links to the messages (${reason}).${/^HTTP 40[134]\b/.test(reason) ? '' : ' Try again in a minute.'}`);
         });
       batch = { keys, links };
       this.linkBatches.set(id, batch);

@@ -77,8 +77,10 @@ export function createServer(vault: <T>(use: (v: Vault) => Promise<T>) => Promis
         'ask again in a minute. loadError in place of loading means the last attempt to load the account failed for the ' +
         'reason given; the next call tries again. notInBundle counts the messages an older server handed no link for ' +
         '(for a large account such a server hands out links to the newest objects only); those are read from the archive ' +
-        'index, marked fromIndex: true. A server that hands out links on demand leaves none out, so it is 0, and objects ' +
-        '(the number of links in the list) is absent.',
+        'index, marked fromIndex: true. With a server that hands out links on demand it counts the records that loading ' +
+        'needed (deletion markers, old entries without an id) and could not open: above 0 means some deletions or old ' +
+        'messages may be missing from the answers. objects ' +
+        '(the number of links in the list) is absent with such a server.',
       inputSchema: {},
     },
     async () => guarded(async () => vault(v => v.listAccounts())),
@@ -155,6 +157,7 @@ export function createServer(vault: <T>(use: (v: Vault) => Promise<T>) => Promis
     {
       description:
         'Messages of one chat in chronological order, newest `limit` (1–500, default 50) by default; page back with `before`. ' +
+        'unreadable: n on the answer means n messages of the page are left out, because neither their sealed record could be opened nor the index holds their text. ' +
         'The answer is {messages, count, more, nextBefore, nextAfter}: `more` says whether the chat holds messages beyond the ' +
         'returned window in the paging direction, `nextBefore` is the timestamp to pass as `before` for the next older page ' +
         '(null when nothing older exists), `nextAfter` likewise for `after`. With `after` alone the page is the OLDEST `limit` ' +

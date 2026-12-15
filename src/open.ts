@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { Vault, WrongPasswordError, fetchBundle, fetchLinks } from './vault.js';
+import { Vault, WrongPasswordError, fetchBundle, fetchLinks, linksUrl } from './vault.js';
 
 export interface Config {
   archiveUrl: string;
@@ -40,6 +40,7 @@ export async function openVault({ archiveUrl, token, password, refreshMs }: Conf
   const started = Date.now();
   const bundle = await fetchBundle(archiveUrl, token);
   const fetchMs = Date.now() - started;
+  if (bundle.links === 'ondemand') linksUrl(archiveUrl);
   try {
     // The bundle is fetched again while serving, so an archive that grows after the bridge started
     // — the live tap seals messages every few seconds — is read as it is now, not as it was.

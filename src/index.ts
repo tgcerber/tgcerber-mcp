@@ -27,7 +27,10 @@ const VERSION: string = (createRequire(import.meta.url)('../package.json') as { 
 function describeArchive(a: AccountListing): string {
   if (a.loadError) return `NOT LOADED: ${a.loadError}`;
   const s = a.archive;
-  if (!s) return a.objects === undefined ? `${a.chats} chats` : `${a.objects} objects`;
+  const left = !a.notInBundle
+    ? []
+    : [a.objects === undefined ? `${a.notInBundle} records could not be opened, some deletions or old messages may be missing` : `${a.notInBundle} messages readable from the index only`];
+  if (!s) return [a.objects === undefined ? `${a.chats} chats` : `${a.objects} objects`, ...left].join(' · ');
   const parts = [`${s.messages} messages`, `${s.media} media`, `${Math.round(s.bytes / 1024 / 1024)} MB`];
   if (s.running) {
     parts.push(`READING HISTORY ${s.running.dialogsDone}${s.running.dialogsTotal ? `/${s.running.dialogsTotal}` : ''} chats`);
@@ -35,7 +38,7 @@ function describeArchive(a: AccountListing): string {
     parts.push(`last message ${s.updatedAt}`);
   }
   if (s.liveArchive) parts.push('live');
-  if (a.notInBundle) parts.push(`${a.notInBundle} messages readable from the index only`);
+  parts.push(...left);
   return parts.join(' · ');
 }
 

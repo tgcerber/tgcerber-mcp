@@ -106,9 +106,11 @@ a minute and a quarter to load and about 250 MB of heap. Until an account has lo
 Links: since 0.8.0 the bridge asks the server for the archive list without a link to every object
 (`?objects=ondemand` on the archive URL) and requests presigned links as it opens records, up to 500 keys in one
 request, from the `links` endpoint beside the archive endpoint (`…/local/archive` becomes `…/local/links`). A message
-of any age then opens from its sealed record, and `notInBundle` is 0. Links are used at once and not kept. A server
+of any age then opens from its sealed record, and `notInBundle` counts the records that loading needed (deletion
+markers, old entries without an id) and could not open: above 0 means some deletions or old messages may be missing
+from the answers. Links are used at once and not kept. A server
 that does not know the parameter answers with its links inside the list, as before, and the bridge reads that too.
-Every request has a deadline: 300 s for the list, 60 s for links, 300 s for one object. A request for the list or
+Every request has a deadline: 300 s for the list, 60 s for links, and 300 s per attempt for one object, up to three attempts. A request for the list or
 for links that reaches its deadline is not repeated. When links cannot be had, a call fails and says so, except
 that a page of messages is served from the archive index where the index holds the text (`fromIndex: true`), and a
 search returns what it has read with `partial: true`.
@@ -122,7 +124,7 @@ Node process of about 70 MB.
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `list_accounts` | — | accounts in scope, each with its archive state: messages, media, size, when it last received a message, and — while a sweep is filling it — chats read of total. `archive.messages` and `archive.media` are the same counts `list_chats` reports; `archive.sealedObjects` is the raw object count in the vault, larger because it counts every version of an edited message, member snapshots and service rows. `loading: true` (with `chats` and the counts null) while the account is still loading, or `loadError` with the reason when the last attempt to load it failed (the next call tries again); `notInBundle` counts its messages whose sealed record the server gave no link for — those are read from the archive index and marked `fromIndex: true`; it is 0 when the server hands out links on demand |
+| `list_accounts` | — | accounts in scope, each with its archive state: messages, media, size, when it last received a message, and — while a sweep is filling it — chats read of total. `archive.messages` and `archive.media` are the same counts `list_chats` reports; `archive.sealedObjects` is the raw object count in the vault, larger because it counts every version of an edited message, member snapshots and service rows. `loading: true` (with `chats` and the counts null) while the account is still loading, or `loadError` with the reason when the last attempt to load it failed (the next call tries again); `notInBundle` counts its messages whose sealed record the server gave no link for — those are read from the archive index and marked `fromIndex: true`; with a server that hands out links on demand it counts the records that loading needed and could not open, and above 0 means some deletions or old messages may be missing from the answers |
 | `list_folders` | `account?` | the owner's Telegram folders and how many archived chats each holds |
 | `list_chats` | `account?`, `folder?`, `unreadOnly?` | chats newest first: id, title, type, folders, message / media / deleted / edited counts, oldest archived message, `historyComplete`, for groups `members` (the count in the last recorded member list), `autoDelete` (Telegram's disappearing-message timer: `{enabled, seconds, seenAt}`, `{enabled:false}` when off, `null` when the archive has never looked), `unread` (`{count, mentions, lastReadMsgId, lastReadAt, seenAt}`), `mediaPolicy`, and `forum` (true for a Telegram group with topics) |
 | `list_chat_members` | `account`, `chat` | everyone in a group — silent members included — with name, username, id, role (owner / admin / member / restricted), join date and inviter, as of the last full check (`capturedAt`); `former` lists people who left or were removed (when and how, from earlier lists and service rows); `changesSince` the joins and leaves seen after the snapshot; `note` when the answer is partial |

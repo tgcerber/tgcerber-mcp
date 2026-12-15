@@ -147,6 +147,8 @@ if (ONDEMAND) {
 let bundleFetches = 0;
 let bundleFetchesOnDemand = 0;
 let failLinks = 0;
+let badLinks = 0;
+const withheld = new Set();
 let refusedLinks = 0;
 const linkRequests = [];
 const server = createServer((req, res) => {
@@ -171,13 +173,17 @@ const server = createServer((req, res) => {
         res.writeHead(403, { 'content-type': 'application/json' });
         return res.end(JSON.stringify({ message: 'refused once' }));
       }
+      if (badLinks > 0) {
+        badLinks -= 1;
+        return json({ links: Object.fromEntries(keys.map(k => [k, null])) });
+      }
       linkRequests.push(keys.length);
       const store = url.pathname === '/links' ? objects : big;
-      json({ links: Object.fromEntries(keys.filter(k => store[k] && k.startsWith(`org/o/emp/${employeeId}/`)).map(k => [k, urlFor(k)])) });
+      json({ links: Object.fromEntries(keys.filter(k => store[k] && !withheld.has(k) && k.startsWith(`org/o/emp/${employeeId}/`)).map(k => [k, urlFor(k)])) });
     });
     return;
   }
-  if (ONDEMAND && url.pathname === '/big/archive') {
+  if (ONDEMAND && (url.pathname === '/big/archive' || url.pathname === '/big/list')) {
     return json({
       v: 2,
       organization: { orgId: 'selftest', name: 'Self Test' },
@@ -186,7 +192,7 @@ const server = createServer((req, res) => {
       links: 'ondemand',
     });
   }
-  if (url.pathname === '/archive') {
+  if (url.pathname === '/archive' || url.pathname === '/list') {
     bundleFetches += 1;
     if (url.searchParams.get('objects') === 'ondemand' && url.searchParams.get('probe') === '1') bundleFetchesOnDemand += 1;
     if (req.headers.authorization !== `Bearer ${TOKEN}`) {
@@ -395,6 +401,9 @@ check('the bundle is asked for links on demand and the configured query is kept'
 if (!ONDEMAND) {
   // The bundle carried every link, so nothing was left to ask for.
   check('a server that puts links in the bundle is not asked for more', linkRequests.length === 0 && refusedLinks === 0, JSON.stringify(linkRequests));
+  const otherPath = await run(['--check'], { TGCERBER_ARCHIVE_URL: `http://127.0.0.1:${server.address().port}/list?probe=1` });
+  // With every link in the bundle the bridge never derives the address for link requests, so the path is free.
+  check('an archive URL that does not end in /archive works with a server that puts links in the bundle', otherPath.code === 0 && /1 readable account/.test(otherPath.err), otherPath.err.trim());
 } else {
   // The bundle carried no object links, so every record read above came through the links endpoint.
   check('records are read through link requests', linkRequests.length > 0 && refusedLinks === 0, JSON.stringify(linkRequests));
@@ -468,6 +477,35 @@ if (!ONDEMAND) {
   await Promise.all([vault.getMessageHistory('big', '8', 1), vault.getMessageHistory('big', '8', 3)]);
   // Both calls reach their record in the same turn of the event loop, before the pending link request is sent.
   check('two lookups made together share one link request', JSON.stringify(linkRequests) === '[2]', JSON.stringify(linkRequests));
+
+  const otherPath = await run(['--check'], { TGCERBER_ARCHIVE_URL: `${origin}/big/list` });
+  // On demand the address for link requests is derived from the archive URL, and this one gives nothing to derive it from.
+  check(
+    'on demand, an archive URL that does not end in /archive is refused as soon as the list has arrived',
+    otherPath.code === 1 && /TGCERBER_ARCHIVE_URL does not end in \/archive/.test(otherPath.err) && !/Try again|bundle received/.test(otherPath.err),
+    otherPath.err.trim(),
+  );
+
+  for (const name of ['del/1', 'msg/100', 'msg/1150']) withheld.add(`org/o/emp/big/${name}.json`);
+  const holed = await openVault({ archiveUrl: `${origin}/big/archive`, token: TOKEN, password: PASSWORD, refreshMs: 3_600_000, idleMs: 0 });
+  await holed.warmUp();
+  const holedAccount = (await holed.listAccounts({ waitMs: 0 }))[0];
+  const holedThread = (await holed.listChats('big')).find(c => c.chat === '7');
+  // The server answers in good form without the key of one tombstone. Loading goes on, one deletion is unknown, and the count says so.
+  check('a tombstone the server gave no link for is counted and does not stop loading', holedAccount.notInBundle === 1 && holedAccount.loadError === undefined && holedThread?.deleted === 699, JSON.stringify([holedAccount, holedThread?.deleted]));
+  const holedCheck = await run(['--check'], { TGCERBER_ARCHIVE_URL: `${origin}/big/archive` });
+  check('--check shows that count on the line of the account', holedCheck.code === 0 && /Big Account {2}\S+ {2}big {2}2 chats · 1 records could not be opened/.test(holedCheck.err), holedCheck.err.trim());
+  const holedPage = await holed.getMessages('big', '7', { limit: 500 });
+  // Message 1150 is on the newest page, has no link and no text in the index.
+  check('a page says how many of its messages it had to leave out', holedPage.count === 499 && holedPage.unreadable === 1 && page.unreadable === undefined, JSON.stringify({ count: holedPage.count, unreadable: holedPage.unreadable }));
+  const holedSearch = await holed.search('needle', { limit: 200 });
+  // Messages 100 and 1150 were not read, and message 100 is one of the twelve that carry the word.
+  check('a search that could not open a record says it is partial and does not count the record', holedSearch.partial === true && holedSearch.scanned === 1201 && holedSearch.hits.length === 11, JSON.stringify({ hits: holedSearch.hits.length, scanned: holedSearch.scanned, partial: holedSearch.partial }));
+  withheld.clear();
+  badLinks = 1;
+  const malformed = await holed.getMessageHistory('big', '8', 2).catch(error => error);
+  // The reply maps every key to null, which is no link, so it is treated as a request that failed.
+  check('a links reply with values that are not links is a failed request', malformed instanceof Error && /did not hand out links to the messages \(the answer is not a list of links\)\. Try again in a minute\./.test(malformed.message) && badLinks === 0, String(malformed?.message ?? JSON.stringify(malformed)));
 
   failLinks = 1;
   const brokenCheck = await run(['--check'], { TGCERBER_ARCHIVE_URL: `${origin}/big/archive` });
